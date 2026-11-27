@@ -1320,12 +1320,38 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_t
     return size;
 }
 
+// The most one device buffer asks of cudaMalloc. A card shared with a desktop
+// fragments: its free memory comes in pieces, and one weights buffer the size
+// of the model is refused while the free would hold it many times over. Capped
+// here, the model's tensors are laid in buffers of at most this size (a tensor
+// larger than it gets a buffer of its own), so any gap of this size holds one.
+// The cap is a runtime word: GGML_CUDA_MAX_BUFFER_MIB, in MiB, read once; unset,
+// invalid or 0, the compiled default below applies.
+#define GGML_CUDA_MAX_BUFFER_ENV "GGML_CUDA_MAX_BUFFER_MIB"
+static constexpr size_t GGML_CUDA_MAX_BUFFER_SIZE = (size_t) 1 << 28;
+
+static size_t ggml_backend_cuda_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
+    GGML_UNUSED(buft);
+    static const size_t max_size = []() -> size_t {
+        const char * env = getenv(GGML_CUDA_MAX_BUFFER_ENV);
+        if (env != nullptr && *env != '\0') {
+            char * end = nullptr;
+            const unsigned long long mib = strtoull(env, &end, 10);
+            if (*end == '\0' && mib > 0 && mib <= ((unsigned long long) 1 << 20)) {
+                return (size_t) mib << 20;
+            }
+        }
+        return GGML_CUDA_MAX_BUFFER_SIZE;
+    }();
+    return max_size;
+}
+
 static const ggml_backend_buffer_type_i ggml_backend_cuda_buffer_type_interface = {
     /* .get_name            = */ ggml_backend_cuda_buffer_type_get_name,
     /* .alloc_buffer        = */ ggml_backend_cuda_buffer_type_alloc_buffer,
     /* .alloc_buffer_n      = */ NULL,
     /* .get_alignment       = */ ggml_backend_cuda_buffer_type_get_alignment,
-    /* .get_max_size        = */ NULL, // defaults to SIZE_MAX
+    /* .get_max_size        = */ ggml_backend_cuda_buffer_type_get_max_size,
     /* .get_alloc_size      = */ ggml_backend_cuda_buffer_type_get_alloc_size,
     /* .get_alloc_size_n    = */ NULL,
     /* .is_host             = */ NULL,
@@ -1804,7 +1830,8 @@ static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggm
 static size_t ggml_backend_cuda_host_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
     GGML_UNUSED(buft);
     // very large pinned allocations can fail (e.g. on Windows) and fall back to pageable memory, smaller ones succeed
-    return 4ull*1024*1024*1024;
+    // easy: pinned host buffers take the device buffer cap too (GGML_CUDA_MAX_BUFFER_MIB)
+    return std::min<size_t>(4ull*1024*1024*1024, ggml_backend_cuda_buffer_type_get_max_size(nullptr));
 }
 
 ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
