@@ -709,6 +709,14 @@ struct server_slot {
             reset();
 
             callback_on_release(id);
+
+            // A supervisor may wait on this line, not on a clock: the slot is
+            // idle from here, and a /slots read after the line says so. Written
+            // straight to stderr (the engine's log), unbuffered, past the
+            // logger's own thread, so it reaches the log as the slot frees.
+            // The prefix "easy: " is stable; match the whole line exactly.
+            fprintf(stderr, "easy: slot %d released, idle\n", id);
+            fflush(stderr);
         }
     }
 
