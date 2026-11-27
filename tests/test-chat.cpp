@@ -3665,6 +3665,50 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .run();
 
         {
+            // easy: a call's arguments are held to the tool's schema: a key the tool
+            // does not declare, or a word its enum does not list, is never
+            // sampled; a call the schema allows parses as before.
+            const common_chat_tool media_tool{
+                "media_set", "work a speaker",
+                R"({"type":"object","properties":{"do":{"type":"string","enum":["play","volume"]},"volume":{"type":"number"},"player":{"type":"string"}},"required":["do"],"additionalProperties":false})"};
+            const common_chat_tool room_tool{
+                "volume_set", "a room's volume",
+                R"({"type":"object","properties":{"room":{"type":"string"},"delta":{"type":"number"}},"required":[],"additionalProperties":false})"};
+
+            tst.test("<|tool_call>call:media_set{do:<|\"|>volume<|\"|>,player:<|\"|>Office Speaker<|\"|>,volume:20}<tool_call|>")
+                .tools({ media_tool, room_tool })
+                .expect(message_with_tool_calls("media_set", R"({"do": "volume", "player": "Office Speaker", "volume": 20})"))
+                .run();
+
+            auto tmpls = read_templates("models/templates/google-gemma-4-31B-it.jinja");
+            common_chat_templates_inputs inputs;
+            inputs.messages    = { message_user };
+            inputs.tools       = { media_tool, room_tool };
+            inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+            auto params = common_chat_templates_apply(tmpls.get(), inputs);
+            auto held = [&](const std::string & out) {
+                auto g = build_grammar(params.grammar);
+                return g && match_string(out, g.get());
+            };
+            const std::string q = "<|\"|>";
+            for (const std::string & ok : {
+                    "<|tool_call>call:media_set{do:" + q + "volume" + q + ",player:" + q + "Office Speaker" + q + ",volume:20}<tool_call|>",
+                    "<|tool_call>call:volume_set{delta:-10,room:" + q + "den" + q + "}<tool_call|>" }) {
+                if (!held(ok)) {
+                    throw std::runtime_error("Gemma 4: the grammar refused a call its schema allows: " + ok + "\n" + params.grammar);
+                }
+            }
+            for (const std::string & bad : {
+                    "<|tool_call>call:volume_set{delta:-10,player:" + q + "office speaker" + q + "}<tool_call|>",
+                    "<|tool_call>call:media_set{do:" + q + "louder" + q + "}<tool_call|>",
+                    "<|tool_call>call:media_set{do:" + q + "play" + q + ",volume:" + q + "loud" + q + "}<tool_call|>" }) {
+                if (held(bad)) {
+                    throw std::runtime_error("Gemma 4: the grammar let through a call its schema forbids: " + bad);
+                }
+            }
+        }
+
+        {
             // additional tests for https://github.com/ggml-org/llama.cpp/pull/21760
             auto tmpls = read_templates("models/templates/google-gemma-4-31B-it.jinja");
 

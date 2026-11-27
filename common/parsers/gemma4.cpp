@@ -96,8 +96,40 @@ class gemma4_schema_parser {
             case common_chat_schema::KIND_ARRAY:  return visit_array(node.as<common_chat_schema_array>(), name);
             case common_chat_schema::KIND_TUPLE:  return visit_tuple(node.as<common_chat_schema_tuple>(), name);
             case common_chat_schema::KIND_OBJECT: return visit_object(node.as<common_chat_schema_object>(), name);
+            // easy: typed values and string enums are held to the schema too
+            case common_chat_schema::KIND_ENUM:    return visit_enum(node.as<common_chat_schema_enum>(), name);
+            case common_chat_schema::KIND_STRING:  return p_.ref("gemma4-string");
+            case common_chat_schema::KIND_NUMBER:
+            case common_chat_schema::KIND_INTEGER: return p_.ref("gemma4-number");
+            case common_chat_schema::KIND_BOOLEAN: return p_.ref("gemma4-bool");
+            case common_chat_schema::KIND_NULL:    return p_.ref("gemma4-null");
             default:                              return p_.ref("gemma4-value");
         }
+    }
+
+    static bool string_enum(const common_chat_schema_enum & node) {
+        if (node.values.empty()) {
+            return false;
+        }
+        for (const auto & v : node.values) {
+            if (!v.is_string()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // A string enum allows only its words; any other enum is a generic value.
+    common_peg_parser visit_enum(const common_chat_schema_enum & node, const std::string & name) {
+        if (!string_enum(node)) {
+            return p_.ref("gemma4-value");
+        }
+        auto words = p_.choice();
+        for (const auto & v : node.values) {
+            words |= p_.literal(v.get<std::string>());
+        }
+        auto string_delim = p_.token("<|\"|>");
+        return p_.rule(name, p_.tag(gemma4::STRING, string_delim + p_.tag(gemma4::STRING_CONTENT, words) + string_delim));
     }
 
     // Whether a schema contributes a shape of its own, as opposed to accepting any value.
@@ -119,7 +151,14 @@ class gemma4_schema_parser {
             case common_chat_schema::KIND_ARRAY:
             case common_chat_schema::KIND_TUPLE:
             case common_chat_schema::KIND_OBJECT:
+            case common_chat_schema::KIND_STRING:
+            case common_chat_schema::KIND_NUMBER:
+            case common_chat_schema::KIND_INTEGER:
+            case common_chat_schema::KIND_BOOLEAN:
+            case common_chat_schema::KIND_NULL:
                 return true;
+            case common_chat_schema::KIND_ENUM:
+                return string_enum(node.as<common_chat_schema_enum>());
             default:
                 return false;
         }
