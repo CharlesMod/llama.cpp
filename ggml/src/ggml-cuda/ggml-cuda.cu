@@ -1021,16 +1021,120 @@ struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
     std::string name;
+    // a buffer laid by the driver's virtual memory: one reserved address
+    // range, mapped over physical pieces wherever the card had them
+    size_t vmm_size = 0;
 
-    ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
+    ggml_backend_cuda_buffer_context(int device, void * dev_ptr, size_t vmm_size = 0) :
         device(device), dev_ptr(dev_ptr),
-        name(GGML_CUDA_NAME + std::to_string(device)) {
+        name(GGML_CUDA_NAME + std::to_string(device)), vmm_size(vmm_size) {
     }
 
     ~ggml_backend_cuda_buffer_context() {
+#if defined(GGML_USE_VMM)
+        if (vmm_size > 0) {
+            ggml_cuda_set_device(device);
+            CU_CHECK(cuMemUnmap((CUdeviceptr) dev_ptr, vmm_size));
+            CU_CHECK(cuMemAddressFree((CUdeviceptr) dev_ptr, vmm_size));
+            return;
+        }
+#endif // defined(GGML_USE_VMM)
         CUDA_CHECK(cudaFree(dev_ptr));
     }
 };
+
+#if defined(GGML_USE_VMM)
+// The card shared with a desktop fragments: its free memory comes in pieces,
+// many smaller than one tensor. A buffer laid by the driver's virtual memory
+// reserves one address range and maps physical pieces into it wherever they
+// are, down to the allocation granularity, so a buffer is refused only when
+// the card's free memory, not its largest gap, is short. On by default where
+// the device supports it; GGML_CUDA_VMM_BUFFERS=0 turns it off.
+static bool ggml_cuda_vmm_buffers(int device) {
+    static const bool on = [] {
+        const char * env = getenv("GGML_CUDA_VMM_BUFFERS");
+        if (env != nullptr && strcmp(env, "0") == 0) {
+            fprintf(stderr, "easy: CUDA VMM buffers off (GGML_CUDA_VMM_BUFFERS=0)\n");
+            return false;
+        }
+        // The mapping grants access to its own device only, and a split across
+        // cards copies between buffers by peer access: with more than one
+        // device the stock allocator (peer-accessible) is the one to use.
+        const int n = ggml_cuda_info().device_count;
+        if (n > 1) {
+            fprintf(stderr, "easy: CUDA VMM buffers off (%d devices)\n", n);
+            return false;
+        }
+        fprintf(stderr, "easy: CUDA VMM buffers on (%d device)\n", n);
+        return true;
+    }();
+    return on && ggml_cuda_info().devices[device].vmm && getenv("GGML_CUDA_P2P") == nullptr &&
+        getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY") == nullptr;
+}
+
+// ggml_cuda_vmm_malloc lays size (rounded to the granularity) over physical
+// pieces: the first try is one piece of the whole, and each refusal halves
+// the piece down to the granularity. Returns 0 when the card cannot hold it,
+// with nothing left mapped or reserved.
+static size_t ggml_cuda_vmm_malloc(void ** ptr, size_t size, int device) {
+    const int physical = ggml_cuda_get_physical_device(device);
+    const size_t gran = ggml_cuda_info().devices[device].vmm_granularity;
+    size = gran * ((size + gran - 1) / gran);
+
+    CUdeviceptr addr = 0;
+    if (cuMemAddressReserve(&addr, size, 0, 0, 0) != CUDA_SUCCESS) {
+        return 0;
+    }
+    CUmemAllocationProp prop = {};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = physical;
+
+    size_t mapped = 0;
+    size_t piece = size;
+    while (mapped < size) {
+        piece = std::min(piece, size - mapped);
+        CUmemGenericAllocationHandle handle;
+        if (cuMemCreate(&handle, piece, &prop, 0) != CUDA_SUCCESS) {
+            if (piece <= gran) {
+                if (mapped > 0) {
+                    cuMemUnmap(addr, mapped);
+                }
+                cuMemAddressFree(addr, size);
+                return 0;
+            }
+            piece = gran * std::max<size_t>(1, (piece / 2) / gran);
+            continue;
+        }
+        const CUresult mr = cuMemMap(addr + mapped, piece, 0, handle, 0);
+        cuMemRelease(handle); // the mapping holds the memory from here
+        if (mr != CUDA_SUCCESS) {
+            // a refused mapping is a refused piece, as a refused cuMemCreate is
+            if (piece <= gran) {
+                if (mapped > 0) {
+                    cuMemUnmap(addr, mapped);
+                }
+                cuMemAddressFree(addr, size);
+                return 0;
+            }
+            piece = gran * std::max<size_t>(1, (piece / 2) / gran);
+            continue;
+        }
+        mapped += piece;
+    }
+    CUmemAccessDesc access = {};
+    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    access.location.id = physical;
+    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    if (cuMemSetAccess(addr, size, &access, 1) != CUDA_SUCCESS) {
+        cuMemUnmap(addr, size);
+        cuMemAddressFree(addr, size);
+        return 0;
+    }
+    *ptr = (void *) addr;
+    return size;
+}
+#endif // defined(GGML_USE_VMM)
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
@@ -1282,6 +1386,23 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
     ggml_cuda_set_device(buft_ctx->device);
 
     void * dev_ptr;
+#if defined(GGML_USE_VMM)
+    if (ggml_cuda_vmm_buffers(buft_ctx->device)) {
+        const size_t vmm_size = ggml_cuda_vmm_malloc(&dev_ptr, size, buft_ctx->device);
+        if (vmm_size != 0) {
+            ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, dev_ptr, vmm_size);
+            return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+        }
+        // the driver's virtual memory refused it: fall through to the stock
+        // allocator for this buffer rather than fail the load
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            GGML_LOG_WARN("%s: VMM allocation of %.2f MiB on device %d failed, falling back to cudaMalloc\n",
+                __func__, size / 1024.0 / 1024.0, buft_ctx->device);
+        }
+    }
+#endif // defined(GGML_USE_VMM)
     cudaError_t err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
     if (err != cudaSuccess) {
         // clear the error
