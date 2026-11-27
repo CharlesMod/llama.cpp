@@ -1,0 +1,13 @@
+# llama.cpp b12651 with easy patches
+
+Unsigned community builds of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT) tag **b12651** (commit f5e6915c28f10330885fcb9243a93ae98d3115ab) with the patches below, built by GitHub Actions on CharlesMod/llama.cpp. Not an official ggml-org release. The binaries are not code-signed.
+
+Patch set id: `e69b6a67` (first 8 hex of sha256 over the sorted lines `name<TAB>sha256` of the source patch files)
+
+| Source patch file | sha256 | Here |
+|---|---|---|
+| cuda-buffer-chunks.patch | 033035fa6c977b8a86b9bb828b61e1899464d7ffe1544dde445ee6e15b9b3ea8 | ported: one CUDA buffer capped at 256 MiB (`GGML_CUDA_MAX_BUFFER_MIB`) |
+| cuda-vmm-buffers.patch | ce35bd879db21bb2f7910f73329941d135aab06d9ececde5b8b4b43b87913ff5 | ported: device buffers laid by the driver's VMM, single GPU, on by default (`GGML_CUDA_VMM_BUFFERS=0` turns it off) |
+| gemma4-tool-args.patch | 7883f3377301b6121d59c5e51a0ed9047a5935056d4c89141bea577698a6b86a | partly upstream (object keys, #31915); ported: string enums and typed values in Gemma 4 tool arguments |
+| slot-checkpoint.patch | 848b0cd233219849143a0b85784151bdc270e47fedbbf3ad460bab903941a789 | already upstream (#26004: context checkpoints are saved inside the slot file) |
+| slot-released-line.patch | e2b2ddc620b2ae9dac6ba87336470c9a82c8322de947b807e2dacdd0f8ce18e8 | ported: the server prints `easy: slot N released, idle` when a slot goes idle |
