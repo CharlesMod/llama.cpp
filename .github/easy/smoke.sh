@@ -8,7 +8,8 @@
 set -euo pipefail
 MODEL_URL=https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf
 MODEL_SHA=270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d
-sha() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+# from stdin: sha256sum escapes its line when a path holds a backslash (Windows), which broke the compare
+sha() { if command -v sha256sum >/dev/null; then sha256sum <"$1"; else shasum -a 256 <"$1"; fi | cut -d' ' -f1; }
 fetch() { curl -fsSL --retry 6 --retry-all-errors --retry-delay 5 -o "$1" "$MODEL_URL" && [ "$(sha "$1")" = "$MODEL_SHA" ]; }
 if [ "${1:-}" = --fetch ]; then
 	fetch "$2" || { rm -f "$2"; echo "smoke: could not fetch the test model" >&2; exit 1; }
