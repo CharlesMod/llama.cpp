@@ -13,7 +13,7 @@
 #                 Default: branch easy/<tag> if it exists, else our newest bN-easyK release.
 #   PATCHES_BASE  the upstream tag PATCHES_FROM sits on (default: the bNNNNN in its name)
 #   FORCE         true: go on even when ours is current or an issue is open
-#   EVENT         github.event_name
+#   EVENT         github.event_name (push: carry ours onto its own base, as a check)
 #   ISSUE_REPO    where failure issues go (default REPO)
 #   WORK          directory for the source repo (made fresh)
 #   OUT           directory for outputs: easy.bundle, patches/, notes.md, issue.md
@@ -60,7 +60,11 @@ git ls-remote --tags "https://github.com/$UPSTREAM.git" |
 	     END {for (t in d) print t, (t in p ? p[t] : d[t])}' >"$OUT/upstream-tags.txt"
 commit_of() { awk -v t="$1" '$1==t {print $2}' "$OUT/upstream-tags.txt"; }
 
-if [ -n "$UP_TAG" ]; then
+if [ "$EVENT" = push ] && [ -z "$UP_TAG" ]; then
+	# a push to easy/ci checks the plan on a known input: ours carried onto its own base
+	UP_TAG=$(grep -oE '^b[0-9]+' <<<"$ours")
+	tag=$UP_TAG; why="push: ours onto its own base, a check of the plan"
+elif [ -n "$UP_TAG" ]; then
 	tag=$UP_TAG; why="asked for $UP_TAG"
 elif [ "$TRACK" = build ]; then
 	tag=$(gh api "repos/$UPSTREAM/releases?per_page=40" -q '.[] | select(.draft|not) | .tag_name' |

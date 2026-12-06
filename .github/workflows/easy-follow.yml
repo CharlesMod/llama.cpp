@@ -57,8 +57,9 @@ on:
 permissions:
   contents: read
 
+# real runs (the schedule, a dispatch with dry_run false) one at a time; a dry run or a push run never waits for them
 concurrency:
-  group: ${{ github.event_name == 'push' && format('easy-follow-push-{0}', github.sha) || 'easy-follow' }}
+  group: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.dry_run || inputs.pin_check != ''))) && format('easy-follow-dry-{0}', github.run_id) || 'easy-follow' }}
   cancel-in-progress: false
 
 env:
