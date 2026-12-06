@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# How this run goes. Env in: EVENT, FOLLOW (vars.EASY_FOLLOW), IN_DRY, IN_TARGETS.
-# Out: run (plan at all), build (build jobs), dry, targets (",a,b,")
+# How this run goes. Env in: EVENT, FOLLOW (vars.EASY_FOLLOW), IN_DRY, IN_TARGETS, IN_PIN_CHECK.
+# Out: run (plan at all), build (build jobs), dry, targets (",a,b,"), pin (a release to check the pin move against)
 set -euo pipefail
 all="linux-cpu linux-vulkan linux-cuda mac-arm64 mac-x64 win-cpu win-vulkan win-cuda12 win-cuda13"
 put() { echo "$1=$2" >>"${GITHUB_OUTPUT:-/dev/stdout}"; }
@@ -13,7 +13,12 @@ schedule)
 		run=false build=false dry=true
 	fi ;;
 workflow_dispatch)
-	dry=${IN_DRY:-true}; t=${IN_TARGETS:-all} ;;
+	dry=${IN_DRY:-true}; t=${IN_TARGETS:-all}
+	if [ -n "${IN_PIN_CHECK:-}" ]; then
+		[[ $IN_PIN_CHECK =~ ^b[0-9]+-easy[0-9]+$ ]] || { note "pin_check must look like b12651-easy3, not '$IN_PIN_CHECK'"; exit 1; }
+		note "pin check only: what moving easyEngine's pin to $IN_PIN_CHECK would do (nothing committed or opened)"
+		put run false; put build false; put dry true; put targets ","; put pin "$IN_PIN_CHECK"; exit 0
+	fi ;;
 push)
 	# a change to easy/ci: plan only (and so register the workflow), never build or publish
 	build=false dry=true ;;
@@ -34,4 +39,5 @@ put run "$run"
 put build "$build"
 put dry "$dry"
 put targets ",$(tr ' ' ',' <<<"$t"),"
+put pin ""
 note "mode: event $EVENT, run $run, build $build, dry $dry, targets $t"

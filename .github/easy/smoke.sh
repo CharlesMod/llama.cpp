@@ -9,12 +9,15 @@ arc=$1 label=$2 extra=${3:-}
 MODEL_URL=https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf
 MODEL_SHA=270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d
 here=$PWD
-tmp=${RUNNER_TEMP:-$PWD}/smoke-$label
+base=${RUNNER_TEMP:-$PWD}
+# Windows runners: RUNNER_TEMP is D:\a\_temp; a POSIX form keeps PATH and the like whole
+! command -v cygpath >/dev/null 2>&1 || base=$(cygpath -u "$base")
+tmp=$base/smoke-$label
 rm -rf "$tmp"; mkdir -p "$tmp/x"
 die() { echo "::error::smoke $label: $*"; echo "| $label | FAILED: $* | | | |" >"$here/smoke-$label.md"; exit 1; }
 unpack() {
 	case "$1" in
-	*.zip) if command -v unzip >/dev/null; then unzip -q -o "$1" -d "$2"; else 7z x -y -o"$2" "$1" >/dev/null; fi ;;
+	*.zip) if command -v unzip >/dev/null; then unzip -q -o "$1" -d "$2"; else 7z x -y -o"$(cygpath -w "$2" 2>/dev/null || echo "$2")" "$1" >/dev/null; fi ;;
 	*) tar -xzf "$1" -C "$2" ;;
 	esac
 }
@@ -28,7 +31,7 @@ if [ -n "$extra" ]; then
 	mkdir -p "$tmp/extra"; unpack "$extra" "$tmp/extra"
 	find "$tmp/extra" -type f -exec cp {} "$dir/" \;
 fi
-model=${RUNNER_TEMP:-$PWD}/stories260K.gguf
+model=$base/stories260K.gguf
 [ -f "$model" ] || curl -fsSL --retry 4 -o "$model" "$MODEL_URL"
 [ "$(sha "$model")" = "$MODEL_SHA" ] || { rm -f "$model"; die "test model checksum"; }
 export LD_LIBRARY_PATH="${SMOKE_LIB:+$SMOKE_LIB:}$dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"

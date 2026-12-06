@@ -4,8 +4,12 @@
 # tools/gencatalog (fork rung <release>, stock rung derived by gencatalog, uv and catalogue version kept),
 # runs the offline catalogue tests, and opens (or updates) one rolling PR from branch llama/follow.
 # Env: REPO RELEASE TAG PATCHSET EE_REPO RUN_URL GH_TOKEN (push/PR token, also given to gencatalog)
+#      DRY=true: regenerate and test only; commit, push and open nothing
 set -euo pipefail
-ee=$1 plan=$(cd "$2" && pwd)
+ee=$1
+mkdir -p "$2"
+plan=$(cd "$2" && pwd)
+DRY=${DRY:-false}
 say() { echo "easy-follow pr: $*" >&2; }
 cd "$ee"
 old=$(jq -r '.llama[0].tag' catalog/catalog.json)
@@ -27,15 +31,26 @@ go test ./catalog/... ./tools/gencatalog/... >"$plan/tests.txt" 2>&1; tests=$?
 go test ./api/ -run TestMediaAuditMatchesPin >"$plan/audit.txt" 2>&1; audit=$?
 set -e
 
+if [ "$DRY" = true ]; then
+	echo "### What moving the pin to $RELEASE would do (dry: nothing committed)" >"$plan/pr.md"
+	echo >>"$plan/pr.md"
+	echo '```' >>"$plan/pr.md"
+	git diff --stat >>"$plan/pr.md"
+	jq -r '.llama[] | "rung \(.tag) (\(.repo)): \([.assets[].id] | join(", "))"' catalog/catalog.json >>"$plan/pr.md"
+	echo '```' >>"$plan/pr.md"
+fi
 git config user.name "easy-follow"
 git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-git switch -q -C llama/follow
-git add catalog/catalog.json
-git commit -q -m "catalog: pin llama.cpp $RELEASE (stock $stock)" -m "Fork release https://github.com/$REPO/releases/tag/$RELEASE (upstream $TAG + easy patch set $PATCHSET), made by easy-follow: $RUN_URL"
-git push -q --force origin llama/follow
+[ "$DRY" = true ] || git switch -q -C llama/follow
+[ "$DRY" = true ] || git add catalog/catalog.json
+if [ "$DRY" != true ]; then
+	git commit -q -m "catalog: pin llama.cpp $RELEASE (stock $stock)" -m "Fork release https://github.com/$REPO/releases/tag/$RELEASE (upstream $TAG + easy patch set ${PATCHSET:-?}), made by easy-follow: $RUN_URL"
+	git push -q --force origin llama/follow
+fi
 
 body=$plan/pr.md
 {
+	[ "$DRY" != true ] || cat "$plan/pr.md"
 	echo "Moves the llama.cpp pin from \`$old\` to [\`$RELEASE\`](https://github.com/$REPO/releases/tag/$RELEASE) (upstream \`$TAG\` + easy patch set \`$PATCHSET\`); the stock rung is now \`$stock\`."
 	echo "Made by [easy-follow]($RUN_URL). This branch is force-updated by each new release; merge the one you want."
 	echo
@@ -56,7 +71,7 @@ body=$plan/pr.md
 	echo
 	echo "<details><summary>Patch set</summary>"
 	echo
-	cat "$plan/patches.md"
+	if [ -f "$plan/patches.md" ]; then cat "$plan/patches.md"; else echo "See the release notes."; fi
 	echo "</details>"
 	if [ "$tests" != 0 ]; then
 		echo
@@ -68,6 +83,11 @@ body=$plan/pr.md
 		echo '</details>'
 	fi
 } >"$body"
+if [ "$DRY" = true ]; then
+	cat "$body"
+	[ -z "${GITHUB_STEP_SUMMARY:-}" ] || cat "$body" >>"$GITHUB_STEP_SUMMARY"
+	exit 0
+fi
 num=$(gh pr list -R "$EE_REPO" --head llama/follow --state open --json number -q '.[0].number // empty')
 title="llama: pin $RELEASE"
 if [ -n "$num" ]; then

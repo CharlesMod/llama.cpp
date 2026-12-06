@@ -46,6 +46,10 @@ on:
         description: 'Go on even when ours is current or an issue is open for the tag'
         type: boolean
         default: false
+      pin_check:
+        description: 'Only check moving easyEngine''s pin to this existing release (bN-easyK): regenerate the catalogue and run its tests; commit and open nothing'
+        type: string
+        default: ''
   push:
     branches: [easy/ci]
     paths: ['.github/workflows/easy-follow.yml', '.github/easy/**']
@@ -72,6 +76,7 @@ jobs:
       build: ${{ steps.mode.outputs.build }}
       dry: ${{ steps.mode.outputs.dry }}
       targets: ${{ steps.mode.outputs.targets }}
+      pin: ${{ steps.mode.outputs.pin }}
       go: ${{ steps.plan.outputs.go }}
       conflict: ${{ steps.plan.outputs.conflict }}
       ours: ${{ steps.plan.outputs.ours }}
@@ -92,6 +97,7 @@ jobs:
           FOLLOW: ${{ vars.EASY_FOLLOW }}
           IN_DRY: ${{ inputs.dry_run }}
           IN_TARGETS: ${{ inputs.targets }}
+          IN_PIN_CHECK: ${{ inputs.pin_check }}
         run: bash .github/easy/mode.sh
 
       - name: Plan
@@ -799,6 +805,40 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           GH_TOKEN: ${{ secrets.EASY_KEEPER_TOKEN }}
         run: bash .github/easy/pr.sh ee easy-plan
+
+  pin-check:
+    needs: plan
+    if: needs.plan.outputs.pin != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ vars.EASY_ENGINE_REPO || 'CharlesMod/easyEngine' }}
+          ref: main
+          path: ee
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: ee/go.mod
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/gencatalog
+          key: gencatalog-${{ needs.plan.outputs.pin }}
+          restore-keys: gencatalog-
+      - name: What moving the pin would do
+        env:
+          DRY: 'true'
+          REPO: ${{ github.repository }}
+          RELEASE: ${{ needs.plan.outputs.pin }}
+          EE_REPO: ${{ vars.EASY_ENGINE_REPO || 'CharlesMod/easyEngine' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          export TAG=${RELEASE%-easy*}
+          bash .github/easy/pr.sh ee easy-plan
 
   issue:
     needs: [plan, ui, linux-cpu, linux-vulkan, linux-cuda, mac-arm64, mac-x64, win-vulkan, win-cuda12, win-cuda13, win-cpu, release, easyengine]
