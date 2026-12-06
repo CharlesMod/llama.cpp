@@ -7,13 +7,17 @@
 // context a 512-token batch reaches about a quarter of the card's fp32 rate. Here the same result
 // is computed per K/V head and chunk of query tokens as S = K^T Q (f16 inputs, f32 accumulate),
 // a masked softmax of S into P (f16), and O = V P (f32 accumulate), written in place. Scratch is
-// bounded (about 64 MiB a chunk) whatever the context.
+// bounded (about 128 MiB a chunk; past about 87k of context, where a chunk would be under 32
+// tokens, the tile kernel keeps the work) whatever the context.
 
 #include "fattn-gemm.cuh"
 #include "fattn-common.cuh"
 #include "convert.cuh"
 
 #include <cstdlib>
+
+// scratch for S (f32) and P (f16) of one token chunk
+#define FATTN_GEMM_BUDGET ((size_t) 128*1024*1024)
 
 // Q (f32, [D, n_tok, n_head], any strides) -> Qh (f16): for the gqa heads of one K/V head, a chunk
 // of ct tokens each, laid [D, ct] per head, heads one after another.
@@ -32,21 +36,23 @@ static __global__ void fattn_gemm_q_to_f16(
 
 // Ot [Dv, gqa*ct] (head j, token t at column j*ct + t) -> dst [Dv, n_head, n_tok]
 static __global__ void fattn_gemm_o_scatter(
-        const float * __restrict__ Ot, float * __restrict__ dst, const int Dv, const int ct, const int nh, const int h0, const int t0) {
+        const float * __restrict__ Ot, const float * __restrict__ inv_sum, float * __restrict__ dst, const int Dv, const int ct, const int nh, const int h0, const int t0) {
     const int t = blockIdx.x;
     const int j = blockIdx.y;
     const float * o = Ot + ((size_t) j*ct + t)*Dv;
     float       * d = dst + ((size_t)(t0 + t)*nh + h0 + j)*Dv;
+    const float   w = inv_sum[(size_t) j*ct + t];
     for (int i = threadIdx.x; i < Dv; i += blockDim.x) {
-        d[i] = o[i];
+        d[i] = o[i]*w;
     }
 }
 
-// one block a column (head j, token t) of S (f32, n_kv contiguous): P = softmax(S + mask) as f16
+// one block a column (head j, token t) of S (f32, n_kv contiguous): P = exp(S + mask - max) as f16 (largest 1,
+// so small weights stay normal f16 numbers) and the column's 1/sum, applied to the output
 template <int nthreads>
 static __global__ void fattn_gemm_softmax(
         const float * __restrict__ S, half * __restrict__ P, const half * __restrict__ mask, const size_t mask_nb1,
-        const int n_kv, const int ct, const int t0, const int n_tok) {
+        float * __restrict__ inv_sum, const int n_kv, const int ct, const int t0, const int n_tok) {
     const int t = blockIdx.x;
     const int j = blockIdx.y;
     const float * s = S + ((size_t) j*ct + t)*n_kv;
@@ -102,7 +108,10 @@ static __global__ void fattn_gemm_softmax(
 
     for (int i = threadIdx.x; i < n_kv; i += nthreads) {
         const float x = s[i] + (m ? __half2float(m[i]) : 0.0f);
-        p[i] = __float2half(mx == -INFINITY ? 0.0f : expf(x - mx)*inv);
+        p[i] = __float2half(mx == -INFINITY ? 0.0f : expf(x - mx));
+    }
+    if (threadIdx.x == 0) {
+        inv_sum[(size_t) j*ct + t] = inv;
     }
 }
 
@@ -135,6 +144,10 @@ bool ggml_cuda_flash_attn_ext_gemm_ok(const int cc, const ggml_tensor * dst) {
     if (Q->ne[0] != 512 || V->ne[0] != 512 || Q->ne[1] < 64) {
         return false;
     }
+    // a chunk of at least 32 tokens within the scratch budget, else K/V are read too often to pay
+    if ((size_t) K->ne[1]*(Q->ne[2]/K->ne[2])*(sizeof(float) + sizeof(half))*32 > FATTN_GEMM_BUDGET) {
+        return false;
+    }
     if (!mask || mask->ne[2] != 1 || mask->type != GGML_TYPE_F16) {
         return false;
     }
@@ -163,6 +176,7 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     cudaStream_t stream = ctx.stream();
     cublasHandle_t handle = ctx.cublas_handle();
+    CUBLAS_CHECK(cublasSetStream(handle, stream));
     ggml_cuda_pool & pool = ctx.pool();
 
     // K and V as f16, in the space the graph keeps for it beside dst (as the tile kernel uses it)
@@ -200,8 +214,8 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
     const int gqa   = nh / nhk;
     const int n_kv  = K->ne[1];
 
-    // the token chunk: S (f32) and P (f16) of the gqa heads stay within about 64 MiB
-    const size_t budget = 64u*1024u*1024u;
+    // the token chunk: S (f32) and P (f16) of the gqa heads stay within about 128 MiB
+    const size_t budget = FATTN_GEMM_BUDGET;
     int ct = (int) (budget / ((size_t) n_kv*gqa*(sizeof(float) + sizeof(half))));
     ct = std::max(1, std::min(ct, n_tok));
     const int nchunks = (n_tok + ct - 1) / ct;
@@ -211,6 +225,7 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
     ggml_cuda_pool_alloc<float> S (pool, (size_t) gqa*ct*n_kv);
     ggml_cuda_pool_alloc<half>  P (pool, (size_t) gqa*ct*n_kv);
     ggml_cuda_pool_alloc<float> Ot(pool, (size_t) gqa*ct*Dv);
+    ggml_cuda_pool_alloc<float> Is(pool, (size_t) gqa*ct);
 
     const float one = 1.0f, zero = 0.0f;
     float * out = (float *) dst->data;
@@ -240,7 +255,7 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
                     &zero, S.get(), CUDA_R_32F, n_kv,
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
 
-                fattn_gemm_softmax<256><<<dim3(cn, gqa), 256, 0, stream>>>(S.get(), P.get(), M3 + 0, mask->nb[1], n_kv, ct, t0, n_tok);
+                fattn_gemm_softmax<256><<<dim3(cn, gqa), 256, 0, stream>>>(S.get(), P.get(), M3 + 0, mask->nb[1], Is.get(), n_kv, ct, t0, n_tok);
                 CUDA_CHECK(cudaGetLastError());
 
                 // Ot [Dv, gqa*ct] = V_h [Dv, n_kv] . P [n_kv, gqa*ct]: one product, V read once
@@ -252,7 +267,7 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
 
                 // to dst[d, hk*gqa + j, t0 + t]
-                fattn_gemm_o_scatter<<<dim3(cn, gqa), 128, 0, stream>>>(Ot.get(), O3, Dv, ct, nh, hk*gqa, t0);
+                fattn_gemm_o_scatter<<<dim3(cn, gqa), 128, 0, stream>>>(Ot.get(), Is.get(), O3, Dv, ct, nh, hk*gqa, t0);
                 CUDA_CHECK(cudaGetLastError());
             }
         }
