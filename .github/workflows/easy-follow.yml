@@ -792,14 +792,11 @@ jobs:
           ref: main
           token: ${{ secrets.EASY_KEEPER_TOKEN }}
           path: ee
+      # no cache for gencatalog's downloads (3 GB a release): it would push the build caches out of the 10 GB
       - uses: actions/setup-go@v6
         with:
           go-version-file: ee/go.mod
-      - uses: actions/cache@v6
-        with:
-          path: ~/.cache/gencatalog
-          key: gencatalog-${{ needs.plan.outputs.release }}
-          restore-keys: gencatalog-
+          cache: false
       - name: Move the pin
         env:
           REPO: ${{ github.repository }}
@@ -825,14 +822,11 @@ jobs:
           ref: main
           path: ee
           persist-credentials: false
+      # no cache for gencatalog's downloads (3 GB a release): it would push the build caches out of the 10 GB
       - uses: actions/setup-go@v6
         with:
           go-version-file: ee/go.mod
-      - uses: actions/cache@v6
-        with:
-          path: ~/.cache/gencatalog
-          key: gencatalog-${{ needs.plan.outputs.pin }}
-          restore-keys: gencatalog-
+          cache: false
       - name: What moving the pin would do
         env:
           DRY: 'true'
