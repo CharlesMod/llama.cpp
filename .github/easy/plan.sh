@@ -215,17 +215,20 @@ put head "$head"
 put patchset "$patchset"
 put count "${#patches[@]}"
 
-# --- release name: next free bM-easyK; a tag left without a release at this very commit is resumed --
-k_rel=$(gh api "repos/$REPO/releases?per_page=100" --paginate -q '.[].tag_name' | sed -nE "s/^$tag-easy([0-9]+)$/\1/p" | sort -n | tail -1) || true
-git ls-remote --tags origin "refs/tags/$tag-easy*" | awk '{r=$2; sub("^refs/tags/","",r); if (r ~ /\^\{\}$/) {sub(/\^\{\}$/,"",r); p[r]=$1} else d[r]=$1}
-	END {for (t in d) print t, (t in p ? p[t] : d[t])}' >"$OUT/fork-tags.txt"
-k_tag=$(sed -nE "s/^$tag-easy([0-9]+) .*/\1/p" "$OUT/fork-tags.txt" | sort -n | tail -1) || true
-k=$((${k_rel:-0} > ${k_tag:-0} ? ${k_rel:-0} : ${k_tag:-0}))
-if [ "$k" -gt 0 ] && [ "${k_tag:-0}" = "$k" ] && [ "${k_rel:-0}" != "$k" ] &&
-	[ "$(awk -v t="$tag-easy$k" '$1==t {print $2}' "$OUT/fork-tags.txt")" = "$head" ]; then
-	release="$tag-easy$k"; put resume true
+# --- release name: K counts our releases over every upstream build (the next number above every
+#     bN-easyK release and tag on the fork); a tag of this build left without its release, at this very
+#     commit, is finished instead
+gh api "repos/$REPO/releases?per_page=100" --paginate -q '.[].tag_name' | grep -E '^b[0-9]+-easy[0-9]+$' >"$OUT/fork-releases.txt" || true
+git ls-remote --tags origin 'refs/tags/b*-easy*' |
+	awk '{r=$2; sub("^refs/tags/","",r); if (r ~ /\^\{\}$/) {sub(/\^\{\}$/,"",r); p[r]=$1} else d[r]=$1}
+	     END {for (t in d) print t, (t in p ? p[t] : d[t])}' | grep -E '^b[0-9]+-easy[0-9]+ ' >"$OUT/fork-tags.txt" || true
+resume=$(awk -v h="$head" -v pre="$tag-easy" 'index($1, pre) == 1 && $2 == h {print $1}' "$OUT/fork-tags.txt" |
+	while read -r t; do grep -qxF "$t" "$OUT/fork-releases.txt" || echo "$t"; done | head -1)
+if [ -n "$resume" ]; then
+	release=$resume; put resume true
 else
-	release="$tag-easy$((k + 1))"; put resume false
+	k=$({ sed -E 's/^b[0-9]+-easy([0-9]+)$/\1/' "$OUT/fork-releases.txt"; sed -E 's/^b[0-9]+-easy([0-9]+) .*/\1/' "$OUT/fork-tags.txt"; } | sort -n | tail -1)
+	release="$tag-easy$((${k:-0} + 1))"; put resume false
 fi
 put release "$release"
 

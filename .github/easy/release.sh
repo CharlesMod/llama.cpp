@@ -64,9 +64,6 @@ if [ "$DRY" != false ]; then
 	exit 0
 fi
 
-[ -n "${PUSH_TOKEN:-}" ] || die "secret EASY_KEEPER_TOKEN is not set: a real run cannot push the tag"
-auth=$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 | tr -d '\n')
-echo "::add-mask::$auth"
 refs=()
 cd "$src"
 git config user.name "easy-follow"
@@ -77,6 +74,9 @@ if [ -z "$tagat" ]; then
 fi
 [ -n "$branch" ] || refs+=("$HEAD_SHA:refs/heads/easy/$TAG")
 if [ "${#refs[@]}" -gt 0 ]; then
+	[ -n "${PUSH_TOKEN:-}" ] || die "secret EASY_KEEPER_TOKEN is not set: cannot push ${refs[*]} (push them by hand at ${HEAD_SHA:0:12} and run again)"
+	auth=$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 | tr -d '\n')
+	echo "::add-mask::$auth"
 	git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push "https://github.com/$REPO.git" "${refs[@]}"
 fi
 cd - >/dev/null
@@ -86,3 +86,7 @@ gh api "repos/$REPO/releases/tags/$R" -q '.assets[] | select(.name != "SHA256SUM
 grep -v '  SHA256SUMS$' "$assets/SHA256SUMS" | sort -k2 | diff - "$plan/digests.txt" || die "GitHub's asset digests differ from SHA256SUMS"
 say "published $R: https://github.com/$REPO/releases/tag/$R"
 [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "**Published** [\`$R\`](https://github.com/$REPO/releases/tag/$R)." >>"$GITHUB_STEP_SUMMARY"
+if [ -z "${PUSH_TOKEN:-}" ]; then
+	say "no EASY_KEEPER_TOKEN: the easyEngine PR is not opened; pin_check=$R shows the move"
+	[ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "No \`EASY_KEEPER_TOKEN\`: the easyEngine pin PR was not opened. \`-f pin_check=$R\` shows the move." >>"$GITHUB_STEP_SUMMARY"
+fi

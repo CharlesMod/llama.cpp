@@ -78,6 +78,7 @@ jobs:
       dry: ${{ steps.mode.outputs.dry }}
       targets: ${{ steps.mode.outputs.targets }}
       pin: ${{ steps.mode.outputs.pin }}
+      token: ${{ steps.mode.outputs.token }}
       go: ${{ steps.plan.outputs.go }}
       conflict: ${{ steps.plan.outputs.conflict }}
       ours: ${{ steps.plan.outputs.ours }}
@@ -99,7 +100,10 @@ jobs:
           IN_DRY: ${{ inputs.dry_run }}
           IN_TARGETS: ${{ inputs.targets }}
           IN_PIN_CHECK: ${{ inputs.pin_check }}
-        run: bash .github/easy/mode.sh
+          HAS_TOKEN: ${{ secrets.EASY_KEEPER_TOKEN != '' }}
+        run: |
+          echo "token=$HAS_TOKEN" >> "$GITHUB_OUTPUT"
+          bash .github/easy/mode.sh
 
       - name: Plan
         id: plan
@@ -119,13 +123,13 @@ jobs:
           OUT: easy-plan
         run: bash .github/easy/plan.sh
 
-      - name: A real run needs the token
-        if: steps.plan.outputs.go == 'true' && steps.mode.outputs.dry == 'false'
+      - name: The schedule needs the token
+        if: steps.plan.outputs.go == 'true' && github.event_name == 'schedule'
         env:
           HAS_TOKEN: ${{ secrets.EASY_KEEPER_TOKEN != '' }}
         run: |
           if [ "$HAS_TOKEN" != true ]; then
-            echo "::error::secret EASY_KEEPER_TOKEN is not set; a real run cannot push or open the easyEngine PR (or set vars.EASY_FOLLOW=off)"
+            echo "::error::secret EASY_KEEPER_TOKEN is not set; the schedule cannot push the tag or open the easyEngine PR (or set vars.EASY_FOLLOW=off)"
             exit 1
           fi
 
@@ -772,7 +776,7 @@ jobs:
 
   easyengine:
     needs: [plan, release]
-    if: needs.plan.outputs.dry == 'false' && needs.release.result == 'success'
+    if: needs.plan.outputs.dry == 'false' && needs.release.result == 'success' && needs.plan.outputs.token == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
