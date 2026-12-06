@@ -7,7 +7,7 @@
 // context a 512-token batch reaches about a quarter of the card's fp32 rate. Here the same result
 // is computed per K/V head and chunk of query tokens as S = K^T Q (f16 inputs, f32 accumulate),
 // a masked softmax of S into P (f16), and O = V P (f32 accumulate), written in place. Scratch is
-// bounded (about 128 MiB a chunk) whatever the context.
+// bounded (about 64 MiB a chunk) whatever the context.
 
 #include "fattn-gemm.cuh"
 #include "fattn-common.cuh"
@@ -200,8 +200,8 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
     const int gqa   = nh / nhk;
     const int n_kv  = K->ne[1];
 
-    // the token chunk: S (f32) and P (f16) of the gqa heads stay within about 128 MiB
-    const size_t budget = 128u*1024u*1024u;
+    // the token chunk: S (f32) and P (f16) of the gqa heads stay within about 64 MiB
+    const size_t budget = 64u*1024u*1024u;
     int ct = (int) (budget / ((size_t) n_kv*gqa*(sizeof(float) + sizeof(half))));
     ct = std::max(1, std::min(ct, n_tok));
     const int nchunks = (n_tok + ct - 1) / ct;
