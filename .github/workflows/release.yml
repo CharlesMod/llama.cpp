@@ -319,7 +319,12 @@ jobs:
             os: ubuntu-24.04
             cuda: '12.8.2'
             label: '12.8'
-            defines: '-DGGML_CUDA_CCCL_VERSION=v3.4.3'
+            # upstream's CUDA 12 default arch set plus native SASS for Pascal
+            # (60-real: P100, whose fp16 paths need __CUDA_ARCH__ >= 600 and
+            # would otherwise JIT from sm_50 PTX without them; 61-real: P40/P4)
+            defines: >-
+              -DGGML_CUDA_CCCL_VERSION=v3.4.3
+              "-DCMAKE_CUDA_ARCHITECTURES=50-virtual;60-real;61-real;61-virtual;70-virtual;75-virtual;80-virtual;86-real;89-real;90-virtual;120a-real"
 
     runs-on: ${{ matrix.os }}
     container: nvidia/cuda:${{ matrix.cuda }}-devel-ubuntu24.04
@@ -374,8 +379,8 @@ jobs:
 
       - name: Build
         id: cmake_build
-        # no CMAKE_CUDA_ARCHITECTURES: use the broad default arch set from
-        # ggml/src/ggml-cuda/CMakeLists.txt so the release binary covers many GPUs
+        # CMAKE_CUDA_ARCHITECTURES comes from matrix.defines: upstream's broad
+        # default set (ggml/src/ggml-cuda/CMakeLists.txt) plus 60-real;61-real
         run: |
           cmake -B build \
             -DCMAKE_INSTALL_RPATH='$ORIGIN' \
