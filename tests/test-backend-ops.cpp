@@ -13305,6 +13305,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Gemma 4 full-attention shape (D 512, GQA 8) as a prompt batch, f16 and q8_0 K/V, Q permuted or not
+    for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0, }) {
+        for (std::array<int32_t, 4> per : { std::array<int32_t, 4>{0, 1, 2, 3}, std::array<int32_t, 4>{0, 2, 1, 3} }) {
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {8, 1}, 1024, 128, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, per));
+        }
+    }
+
     // KV-head counts that do not divide the device count
     for (int hs : { 128, 256, 512, }) {
         for (int nh : { 1, 2, 6, }) {
