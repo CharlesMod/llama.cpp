@@ -35,7 +35,7 @@ notes=$plan/notes.md
 {
 	echo "llama.cpp upstream [\`$TAG\`](https://github.com/ggml-org/llama.cpp/releases/tag/$TAG) (\`${UPCOMMIT:0:12}\`) with the Hive's easy patch set \`$PATCHSET\`, built by [easy-follow]($RUN_URL) from \`easy/ci\` \`${CI_SHA:0:12}\`."
 	echo
-	cat "$plan/patches.md"
+	tail -n +3 "$plan/patches.md"   # its first line says what the line above says
 	echo
 	echo "### Smoke tests (on the build runners, no GPU: \`--version\`, \`--list-devices\`, a tiny model on the CPU)"
 	echo
