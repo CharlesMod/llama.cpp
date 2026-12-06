@@ -72,8 +72,13 @@ static ggml_backend_buft_alloc_buffer_n_plan_t ggml_backend_buft_alloc_buffer_n_
             this_size = GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), alignment);
         }
 
-        // flush the current buffer if adding this tensor would exceed max_size
-        if (this_size > 0 && cur_buf_size > 0 && (cur_buf_size + this_size) > max_size) {
+        // flush the current buffer if adding this tensor would exceed max_size.
+        // A view adds no bytes, so it never starts a new buffer: it stays in the
+        // range of the tensors before it and is initialized there. Cutting on a
+        // view (possible once one tensor alone exceeds max_size) restarted the
+        // count at 0, and views trailing the list were then in no plan item and
+        // never initialized (data NULL).
+        if (cur_buf_size > 0 && this_size > 0 && (cur_buf_size + this_size) > max_size) {
             plan.push_back({ cur_buf_size, first, i });
             cur_buf_size = this_size;
             first        = i;
