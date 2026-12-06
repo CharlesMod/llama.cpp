@@ -10,6 +10,8 @@ ee=$1
 mkdir -p "$2"
 plan=$(cd "$2" && pwd)
 DRY=${DRY:-false}
+PATCHSET=${PATCHSET:-}   # a pin check (dry) has no plan, so no patch set id
+TAG=${TAG:-${RELEASE%-easy*}}
 say() { echo "easy-follow pr: $*" >&2; }
 cd "$ee"
 old=$(jq -r '.llama[0].tag' catalog/catalog.json)
@@ -51,7 +53,7 @@ fi
 body=$plan/pr.md
 {
 	[ "$DRY" != true ] || cat "$plan/pr.md"
-	echo "Moves the llama.cpp pin from \`$old\` to [\`$RELEASE\`](https://github.com/$REPO/releases/tag/$RELEASE) (upstream \`$TAG\` + easy patch set \`$PATCHSET\`); the stock rung is now \`$stock\`."
+	echo "Moves the llama.cpp pin from \`$old\` to [\`$RELEASE\`](https://github.com/$REPO/releases/tag/$RELEASE) (upstream \`$TAG\` + easy patch set \`${PATCHSET:-see the release notes}\`); the stock rung is now \`$stock\`."
 	echo "Made by [easy-follow]($RUN_URL). This branch is force-updated by each new release; merge the one you want."
 	echo
 	echo "Fork rung ids: $ids."
