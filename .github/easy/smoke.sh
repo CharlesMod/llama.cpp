@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
 # Usage: smoke.sh <archive> <label> [extra-archive]
+#        smoke.sh --fetch <path>   (get the test model to <path> and check it; the plan job does this once)
 # Unpacks <archive> (and an extra such as the CUDA runtime, flat beside llama-server, as easyEngine does),
 # runs llama-server --version and --list-devices, then loads a tiny model on the CPU and asks one completion.
 # Env: SMOKE_LIB (dirs put first on LD_LIBRARY_PATH, e.g. a libcuda stub), RUNNER_TEMP.
 # Writes smoke-<label>.md (one table row) in the current directory. Exit 1 on any failure.
 set -euo pipefail
-arc=$1 label=$2 extra=${3:-}
 MODEL_URL=https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf
 MODEL_SHA=270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d
+sha() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+fetch() { curl -fsSL --retry 6 --retry-all-errors --retry-delay 5 -o "$1" "$MODEL_URL" && [ "$(sha "$1")" = "$MODEL_SHA" ]; }
+if [ "${1:-}" = --fetch ]; then
+	fetch "$2" || { rm -f "$2"; echo "smoke: could not fetch the test model" >&2; exit 1; }
+	exit 0
+fi
+arc=$1 label=$2 extra=${3:-}
 here=$PWD
 base=${RUNNER_TEMP:-$PWD}
 # Windows runners: RUNNER_TEMP is D:\a\_temp; a POSIX form keeps PATH and the like whole
@@ -21,7 +28,6 @@ unpack() {
 	*) tar -xzf "$1" -C "$2" ;;
 	esac
 }
-sha() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 
 unpack "$arc" "$tmp/x"
 srv=$(find "$tmp/x" -type f \( -name llama-server -o -name llama-server.exe \) | head -1)
@@ -32,7 +38,11 @@ if [ -n "$extra" ]; then
 	find "$tmp/extra" -type f -exec cp {} "$dir/" \;
 fi
 model=$base/stories260K.gguf
-[ -f "$model" ] || curl -fsSL --retry 4 -o "$model" "$MODEL_URL"
+# the plan job fetched it once (easy-plan/); a runner fetches its own only without that
+planned=${GITHUB_WORKSPACE:-$PWD}/easy-plan/stories260K.gguf
+! command -v cygpath >/dev/null 2>&1 || planned=$(cygpath -u "$planned")
+[ -f "$model" ] || [ ! -f "$planned" ] || cp "$planned" "$model"
+[ -f "$model" ] || fetch "$model" || die "could not fetch the test model"
 [ "$(sha "$model")" = "$MODEL_SHA" ] || { rm -f "$model"; die "test model checksum"; }
 export LD_LIBRARY_PATH="${SMOKE_LIB:+$SMOKE_LIB:}$dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PATH="$dir:$PATH"   # Windows finds DLLs beside the exe anyway; harmless elsewhere

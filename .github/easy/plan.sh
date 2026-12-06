@@ -111,6 +111,8 @@ note "### Plan"
 note "- ours: \`$ours\`; target: \`$tag\` ($why) at \`${upcommit:0:12}\`"
 note "- go: **$go** ($reason)"
 [ "$go" = true ] || { say "nothing to do: $reason"; exit 0; }
+# the smoke tests' model, fetched once here and carried in the plan, so no build runner needs Hugging Face
+bash "$(dirname "$0")/smoke.sh" --fetch "$OUT/stories260K.gguf" || die "could not fetch the smoke test model"
 
 # --- the patch set -------------------------------------------------------------
 src=$PATCHES_FROM
