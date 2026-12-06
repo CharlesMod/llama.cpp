@@ -1,0 +1,830 @@
+# easy-follow: keep the Hive's llama.cpp (upstream + the easy patch set) on upstream's newest release.
+#
+# Lives on branch easy/ci of CharlesMod/llama.cpp, apart from the source branches. Each run:
+#   plan     which upstream build to follow, and carry the easy patch set onto it (a patch that will not
+#            apply stops the run and opens an issue; nothing is dropped quietly)
+#   build    the backends easyEngine's catalogue names (Linux CPU/Vulkan/CUDA, macOS arm64/x64, Windows
+#            CPU/Vulkan/CUDA 12.4/13.5), each smoke-tested on its runner
+#   release  tag <bNNNNN>-easy<K> and publish it with SHA256SUMS (never over an existing tag)
+#   pr       one rolling PR in easyEngine that moves its pin
+# How it works and how to mend it: easyEngine docs/LLAMA-BUILD.md.
+#
+# Repository settings it reads:
+#   secrets.EASY_KEEPER_TOKEN  fine-grained token (llama.cpp + easyEngine): contents, workflows, pull requests, issues
+#   vars.EASY_FOLLOW           'off' stops the schedule
+#   vars.EASY_TRACK            'release' (default: upstream's Latest release) or 'build' (every bNNNNN)
+#   vars.EASY_ISSUE_REPO       where failure issues go (default: this repository)
+#   vars.EASY_ENGINE_REPO      default CharlesMod/easyEngine
+name: easy-follow
+
+on:
+  schedule:
+    - cron: '23 * * * *' # hourly; GitHub runs schedules only from the default branch
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Upstream build tag to follow (bNNNNN). Empty: by vars.EASY_TRACK (default: Latest release)'
+        type: string
+        default: ''
+      patches_from:
+        description: 'Fork ref with the patch set (tag or branch). Empty: easy/<tag> if it exists, else our newest bN-easyK'
+        type: string
+        default: ''
+      patches_base:
+        description: 'Upstream tag that patches_from sits on. Empty: the bNNNNN in its name'
+        type: string
+        default: ''
+      dry_run:
+        description: 'Dry run: plan, build and smoke-test, but push, tag, publish and open nothing'
+        type: boolean
+        default: true
+      targets:
+        description: 'all, or some of: linux-cpu linux-vulkan linux-cuda mac-arm64 mac-x64 win-cpu win-vulkan win-cuda12 win-cuda13 (dry runs only)'
+        type: string
+        default: all
+      force:
+        description: 'Go on even when ours is current or an issue is open for the tag'
+        type: boolean
+        default: false
+  push:
+    branches: [easy/ci]
+    paths: ['.github/workflows/easy-follow.yml', '.github/easy/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.event_name == 'push' && format('easy-follow-push-{0}', github.sha) || 'easy-follow' }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: ggml-org/llama.cpp
+  CMAKE_ARGS: "-DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DGGML_RPC=ON -DLLAMA_CONNECT=ON"
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    outputs:
+      run: ${{ steps.mode.outputs.run }}
+      build: ${{ steps.mode.outputs.build }}
+      dry: ${{ steps.mode.outputs.dry }}
+      targets: ${{ steps.mode.outputs.targets }}
+      go: ${{ steps.plan.outputs.go }}
+      conflict: ${{ steps.plan.outputs.conflict }}
+      ours: ${{ steps.plan.outputs.ours }}
+      tag: ${{ steps.plan.outputs.tag }}
+      upcommit: ${{ steps.plan.outputs.upcommit }}
+      release: ${{ steps.plan.outputs.release }}
+      head: ${{ steps.plan.outputs.head }}
+      patchset: ${{ steps.plan.outputs.patchset }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Mode
+        id: mode
+        env:
+          EVENT: ${{ github.event_name }}
+          FOLLOW: ${{ vars.EASY_FOLLOW }}
+          IN_DRY: ${{ inputs.dry_run }}
+          IN_TARGETS: ${{ inputs.targets }}
+        run: bash .github/easy/mode.sh
+
+      - name: Plan
+        id: plan
+        if: steps.mode.outputs.run == 'true'
+        env:
+          REPO: ${{ github.repository }}
+          TRACK: ${{ vars.EASY_TRACK || 'release' }}
+          UP_TAG: ${{ inputs.upstream_tag }}
+          PATCHES_FROM: ${{ inputs.patches_from }}
+          PATCHES_BASE: ${{ inputs.patches_base }}
+          FORCE: ${{ inputs.force }}
+          EVENT: ${{ github.event_name }}
+          ISSUE_REPO: ${{ vars.EASY_ISSUE_REPO || github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GH_TOKEN: ${{ github.token }}
+          WORK: ${{ runner.temp }}/easy-src
+          OUT: easy-plan
+        run: bash .github/easy/plan.sh
+
+      - name: A real run needs the token
+        if: steps.plan.outputs.go == 'true' && steps.mode.outputs.dry == 'false'
+        env:
+          HAS_TOKEN: ${{ secrets.EASY_KEEPER_TOKEN != '' }}
+        run: |
+          if [ "$HAS_TOKEN" != true ]; then
+            echo "::error::secret EASY_KEEPER_TOKEN is not set; a real run cannot push or open the easyEngine PR (or set vars.EASY_FOLLOW=off)"
+            exit 1
+          fi
+
+      - name: Keep the plan
+        if: steps.plan.outputs.go == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: easy-plan
+          path: easy-plan/
+          retention-days: 14
+
+      - name: Issue (the patch set does not carry)
+        if: failure() && steps.plan.outputs.conflict == 'true' && steps.mode.outputs.dry == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.EASY_KEEPER_TOKEN || github.token }}
+          ISSUE_REPO: ${{ vars.EASY_ISSUE_REPO || github.repository }}
+        run: bash .github/easy/issue.sh "$(cat easy-plan/issue-title.txt)" easy-plan/issue.md
+
+  ui:
+    needs: plan
+    if: needs.plan.outputs.build == 'true' && needs.plan.outputs.go == 'true' && (contains(needs.plan.outputs.targets, ',linux-') || contains(needs.plan.outputs.targets, ',mac-') || contains(needs.plan.outputs.targets, ',win-cpu,'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/easy/source
+        with:
+          tag: ${{ needs.plan.outputs.tag }}
+          head: ${{ needs.plan.outputs.head }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Build the UI
+        working-directory: src/ui/apps/chat
+        env:
+          VITE_PUBLIC_HUGGING_FACE: 'true'
+        run: |
+          export LLAMA_BUILD_NUMBER="b$(git rev-list --count HEAD)"
+          npm ci
+          npm run build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: llama-ui
+          path: src/ui/apps/chat/dist/
+          retention-days: 3
+
+  linux-cpu:
+    needs: [plan, ui]
+    if: needs.plan.outputs.build == 'true' && needs.plan.outputs.go == 'true' && contains(needs.plan.outputs.targets, ',linux-cpu,')
+    runs-on: ubuntu-22.04
+    env:
+      REL: ${{ needs.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/easy/source
+        with:
+          tag: ${{ needs.plan.outputs.tag }}
+          head: ${{ needs.plan.outputs.head }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: llama-ui
+          path: src/ui/apps/chat/dist
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libssl-dev
+      - uses: ggml-org/ccache-action@v1.2.24
+        with:
+          key: easy-ubuntu-22.04-cpu
+          evict-old-files: 1d
+      - name: Build
+        working-directory: src
+        run: |
+          cmake -B build \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DLLAMA_FATAL_WARNINGS=ON \
+            $CMAKE_ARGS
+          cmake --build build --config Release -j $(nproc)
+      - name: Pack
+        run: |
+          cp src/LICENSE src/build/bin/
+          tar -czf "llama-$REL-bin-ubuntu-x64.tar.gz" --transform "s,^\.,llama-$REL," -C src/build/bin .
+      - name: Smoke test
+        run: bash .github/easy/smoke.sh "llama-$REL-bin-ubuntu-x64.tar.gz" linux-cpu
+      - uses: actions/upload-artifact@v7
+        with:
+          path: llama-${{ env.REL }}-bin-ubuntu-x64.tar.gz
+          archive: false
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: smoke-linux-cpu
+          path: smoke-linux-cpu.md
+          if-no-files-found: ignore
+
+  linux-vulkan:
+    needs: [plan, ui]
+    if: needs.plan.outputs.build == 'true' && needs.plan.outputs.go == 'true' && contains(needs.plan.outputs.targets, ',linux-vulkan,')
+    runs-on: ubuntu-22.04
+    env:
+      REL: ${{ needs.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/easy/source
+        with:
+          tag: ${{ needs.plan.outputs.tag }}
+          head: ${{ needs.plan.outputs.head }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: llama-ui
+          path: src/ui/apps/chat/dist
+      - name: Dependencies
+        run: |
+          wget -qO - https://packages.lunarg.com/lunarg-signing-key-pub.asc | sudo apt-key add -
+          sudo wget -qO /etc/apt/sources.list.d/lunarg-vulkan-jammy.list https://packages.lunarg.com/vulkan/lunarg-vulkan-jammy.list
+          sudo apt-get update -y
+          sudo apt-get install -y build-essential mesa-vulkan-drivers vulkan-sdk libssl-dev
+      - uses: ggml-org/ccache-action@v1.2.24
+        with:
+          key: easy-ubuntu-22.04-vulkan
+          evict-old-files: 1d
+      - name: Build
+        working-directory: src
+        run: |
+          cmake -B build \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_VULKAN=ON \
+            $CMAKE_ARGS
+          cmake --build build --config Release -j $(nproc)
+      - name: Pack
+        run: |
+          cp src/LICENSE src/build/bin/
+          tar -czf "llama-$REL-bin-ubuntu-vulkan-x64.tar.gz" --transform "s,^\.,llama-$REL," -C src/build/bin .
+      - name: Smoke test
+        run: bash .github/easy/smoke.sh "llama-$REL-bin-ubuntu-vulkan-x64.tar.gz" linux-vulkan
+      - uses: actions/upload-artifact@v7
+        with:
+          path: llama-${{ env.REL }}-bin-ubuntu-vulkan-x64.tar.gz
+          archive: false
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: smoke-linux-vulkan
+          path: smoke-linux-vulkan.md
+          if-no-files-found: ignore
+
+  linux-cuda:
+    needs: [plan, ui]
+    if: needs.plan.outputs.build == 'true' && needs.plan.outputs.go == 'true' && contains(needs.plan.outputs.targets, ',linux-cuda,')
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.8.2-devel-ubuntu24.04
+    defaults:
+      run:
+        shell: bash
+    env:
+      REL: ${{ needs.plan.outputs.release }}
+    steps:
+      # the container has no git: install it first so that checkout makes real repositories
+      - name: Dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates curl unzip build-essential cmake ninja-build libssl-dev jq python3-venv
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Git safe directories
+        run: git config --global --add safe.directory '*'
+      - uses: ./.github/easy/source
+        with:
+          tag: ${{ needs.plan.outputs.tag }}
+          head: ${{ needs.plan.outputs.head }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: llama-ui
+          path: src/ui/apps/chat/dist
+      - uses: ggml-org/ccache-action@v1.2.24
+        with:
+          key: easy-ubuntu-24.04-cuda-12.8-x64
+          evict-old-files: 1d
+          max-size: 1G
+      - name: Build
+        working-directory: src
+        # the Hive's cards natively: P100/P40 (60, 61), GTX 1650 Ti (75), RTX 3050 (86), RTX 5080 (120a);
+        # the rest of upstream's CUDA 12 set as PTX or SASS, as before
+        run: |
+          cmake -B build \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_CUDA=ON \
+            -DGGML_CUDA_NCCL=OFF \
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 \
+            "-DCMAKE_CUDA_ARCHITECTURES=50-virtual;60-real;61-real;61-virtual;70-virtual;75-real;80-virtual;86-real;89-real;90-virtual;120a-real" \
+            $CMAKE_ARGS
+          cmake --build build --config Release -j $(nproc)
+      - name: Pack
+        run: |
+          cp src/LICENSE src/build/bin/
+          tar -czf "llama-$REL-bin-ubuntu-cuda-12.8-x64.tar.gz" --transform "s,^\.,llama-$REL," -C src/build/bin .
+          # the CUDA runtime the backend links, as plain files, unpacked beside llama-server by easyEngine
+          mkdir -p cudart
+          cp -L /usr/local/cuda/lib64/libcudart.so.12 /usr/local/cuda/lib64/libcublas.so.12 /usr/local/cuda/lib64/libcublasLt.so.12 cudart/
+          tar -czf "cudart-llama-$REL-bin-ubuntu-cuda-12.8-x64.tar.gz" --transform "s,^\.,cudart-llama-$REL-bin-ubuntu-cuda-12.8-x64," -C cudart .
+      - name: Smoke test (no GPU; the driver stub lets the CUDA backend load)
+        run: |
+          mkdir -p "$RUNNER_TEMP/cudastub"
+          ln -sf /usr/local/cuda/lib64/stubs/libcuda.so "$RUNNER_TEMP/cudastub/libcuda.so.1"
+          SMOKE_LIB="$RUNNER_TEMP/cudastub" bash .github/easy/smoke.sh "llama-$REL-bin-ubuntu-cuda-12.8-x64.tar.gz" linux-cuda "cudart-llama-$REL-bin-ubuntu-cuda-12.8-x64.tar.gz"
+      - uses: actions/upload-artifact@v7
+        with:
+          path: llama-${{ env.REL }}-bin-ubuntu-cuda-12.8-x64.tar.gz
+          archive: false
+      - uses: actions/upload-artifact@v7
+        with:
+          path: cudart-llama-${{ env.REL }}-bin-ubuntu-cuda-12.8-x64.tar.gz
+          archive: false
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: smoke-linux-cuda
+          path: smoke-linux-cuda.md
+          if-no-files-found: ignore
+
+  mac-arm64:
+    needs: [plan, ui]
+    if: needs.plan.outputs.build == 'true' && needs.plan.outputs.go == 'true' && contains(needs.plan.outputs.targets, ',mac-arm64,')
+    runs-on: macos-26
+    env:
+      REL: ${{ needs.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/easy/source
+        with:
+          tag: ${{ needs.plan.outputs.tag }}
+          head: ${{ needs.plan.outputs.head }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: llama-ui
+          path: src/ui/apps/chat/dist
+      - uses: ggml-org/ccache-action@v1.2.24
+        with:
+          key: easy-macos-26-arm64
+          evict-old-files: 1d
+      - name: Build
+        working-directory: src
+        run: |
+          cmake -B build \
+            -DGGML_METAL_EMBED_LIBRARY=ON \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 \
+            -DCMAKE_INSTALL_RPATH='@loader_path' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DLLAMA_FATAL_WARNINGS=ON \
+            -DLLAMA_BUILD_BORINGSSL=ON \
+            $CMAKE_ARGS
+          cmake --build build --config Release -j $(sysctl -n hw.logicalcpu)
+      - name: Pack
+        run: |
+          cp src/LICENSE src/build/bin/
+          tar -czf "llama-$REL-bin-macos-arm64.tar.gz" -s ",^\.,llama-$REL," -C src/build/bin .
+      - name: Smoke test
+        run: bash .github/easy/smoke.sh "llama-$REL-bin-macos-arm64.tar.gz" mac-arm64
+      - uses: actions/upload-artifact@v7
+        with:
+          path: llama-${{ env.REL }}-bin-macos-arm64.tar.gz
+          archive: false
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: smoke-mac-arm64
+          path: smoke-mac-arm64.md
+          if-no-files-found: ignore
+
+  mac-x64:
+    needs: [plan, ui]
+    if: needs.plan.outputs.build == 'true' && needs.plan.outputs.go == 'true' && contains(needs.plan.outputs.targets, ',mac-x64,')
+    runs-on: macos-15-intel
+    env:
+      REL: ${{ needs.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/easy/source
+        with:
+          tag: ${{ needs.plan.outputs.tag }}
+          head: ${{ needs.plan.outputs.head }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: llama-ui
+          path: src/ui/apps/chat/dist
+      - uses: ggml-org/ccache-action@v1.2.24
+        with:
+          key: easy-macos-15-intel-x64
+          evict-old-files: 1d
+      - name: Build
+        working-directory: src
+        # Metal is off on x64, as upstream (its runners have no GPU)
+        run: |
+          cmake -B build \
+            -DGGML_METAL=OFF \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 \
+            -DCMAKE_INSTALL_RPATH='@loader_path' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DLLAMA_FATAL_WARNINGS=ON \
+            -DLLAMA_BUILD_BORINGSSL=ON \
+            $CMAKE_ARGS
+          cmake --build build --config Release -j $(sysctl -n hw.logicalcpu)
+      - name: Pack
+        run: |
+          cp src/LICENSE src/build/bin/
+          tar -czf "llama-$REL-bin-macos-x64.tar.gz" -s ",^\.,llama-$REL," -C src/build/bin .
+      - name: Smoke test
+        run: bash .github/easy/smoke.sh "llama-$REL-bin-macos-x64.tar.gz" mac-x64
+      - uses: actions/upload-artifact@v7
+        with:
+          path: llama-${{ env.REL }}-bin-macos-x64.tar.gz
+          archive: false
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: smoke-mac-x64
+          path: smoke-mac-x64.md
+          if-no-files-found: ignore
+
+  # builds only the Vulkan backend; win-cpu puts llama-server in its zip
+  win-vulkan:
+    needs: plan
+    if: needs.plan.outputs.build == 'true' && needs.plan.outputs.go == 'true' && contains(needs.plan.outputs.targets, ',win-vulkan,')
+    runs-on: windows-2025
+    env:
+      VULKAN_VERSION: 1.4.357.0
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/easy/source
+        with:
+          tag: ${{ needs.plan.outputs.tag }}
+          head: ${{ needs.plan.outputs.head }}
+      - name: Vulkan SDK
+        run: |
+          curl.exe -o $env:RUNNER_TEMP/VulkanSDK-Installer.exe -L "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe"
+          & "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" --accept-licenses --default-answer --confirm-command install
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\${env:VULKAN_VERSION}"
+          Add-Content $env:GITHUB_PATH "C:\VulkanSDK\${env:VULKAN_VERSION}\bin"
+      - name: Ninja and LLVM
+        run: |
+          choco install ninja
+          choco install llvm --version=22.1.8
+          echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+      - name: Build
+        working-directory: src
+        run: |
+          cmake -S . -B build -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_CPU=OFF -DGGML_BACKEND_DL=ON -DLLAMA_BUILD_BORINGSSL=ON
+          cmake --build build --config Release --target ggml-vulkan
+      - name: Pack
+        run: 7z a -snl llama-bin-win-vulkan-x64.zip .\src\build\bin\Release\ggml-vulkan.dll
+      - uses: actions/upload-artifact@v7
+        with:
+          path: llama-bin-win-vulkan-x64.zip
+          archive: false
+
+  # builds only the CUDA backend; win-cpu puts llama-server in its zip
+  win-cuda12:
+    needs: plan
+    if: needs.plan.outputs.build == 'true' && needs.plan.outputs.go == 'true' && contains(needs.plan.outputs.targets, ',win-cuda12,')
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/easy/source
+        with:
+          tag: ${{ needs.plan.outputs.tag }}
+          head: ${{ needs.plan.outputs.head }}
+      - name: CUDA toolkit
+        uses: ./src/.github/actions/windows-setup-cuda
+        with:
+          cuda_version: '12.4'
+          cuda_arch: x64
+      - name: Ninja
+        run: choco install ninja
+      - uses: ggml-org/ccache-action@v1.2.24
+        with:
+          key: easy-windows-2022-x64-cuda-12.4
+          evict-old-files: 1d
+          max-size: 1G
+      - name: Build
+        working-directory: src
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build -G "Ninja Multi-Config" ^
+            -DGGML_BACKEND_DL=ON ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_CPU=OFF ^
+            -DGGML_CUDA=ON ^
+            -DLLAMA_BUILD_BORINGSSL=ON ^
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3
+          set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
+          cmake --build build --config Release -j %NINJA_JOBS% --target ggml-cuda
+      - name: Pack
+        run: |
+          7z a -snl llama-bin-win-cuda-12.4-x64.zip .\src\build\bin\Release\ggml-cuda.dll
+          $dst='.\cudart\'
+          robocopy "${{ env.CUDA_PATH }}\bin" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
+          robocopy "${{ env.CUDA_PATH }}\lib" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
+          robocopy "${{ env.CUDA_PATH }}\bin\x64" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
+          7z a cudart-llama-bin-win-cuda-12.4-x64.zip $dst\*
+      - uses: actions/upload-artifact@v7
+        with:
+          path: llama-bin-win-cuda-12.4-x64.zip
+          archive: false
+      - uses: actions/upload-artifact@v7
+        with:
+          path: cudart-llama-bin-win-cuda-12.4-x64.zip
+          archive: false
+
+  win-cuda13:
+    needs: plan
+    if: needs.plan.outputs.build == 'true' && needs.plan.outputs.go == 'true' && contains(needs.plan.outputs.targets, ',win-cuda13,')
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/easy/source
+        with:
+          tag: ${{ needs.plan.outputs.tag }}
+          head: ${{ needs.plan.outputs.head }}
+      - name: CUDA toolkit
+        uses: ./src/.github/actions/windows-setup-cuda
+        with:
+          cuda_version: '13.5'
+          cuda_arch: x64
+      - name: Ninja
+        run: choco install ninja
+      - uses: ggml-org/ccache-action@v1.2.24
+        with:
+          key: easy-windows-2022-x64-cuda-13.5
+          evict-old-files: 1d
+          max-size: 1G
+      - name: Build
+        working-directory: src
+        shell: cmd
+        # CUDA 13.5 brings its own CCCL (>= 3.5)
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build -G "Ninja Multi-Config" ^
+            -DGGML_BACKEND_DL=ON ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_CPU=OFF ^
+            -DGGML_CUDA=ON ^
+            -DLLAMA_BUILD_BORINGSSL=ON
+          set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
+          cmake --build build --config Release -j %NINJA_JOBS% --target ggml-cuda
+      - name: Pack
+        run: |
+          7z a -snl llama-bin-win-cuda-13.5-x64.zip .\src\build\bin\Release\ggml-cuda.dll
+          $dst='.\cudart\'
+          robocopy "${{ env.CUDA_PATH }}\bin" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
+          robocopy "${{ env.CUDA_PATH }}\lib" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
+          robocopy "${{ env.CUDA_PATH }}\bin\x64" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
+          7z a cudart-llama-bin-win-cuda-13.5-x64.zip $dst\*
+      - uses: actions/upload-artifact@v7
+        with:
+          path: llama-bin-win-cuda-13.5-x64.zip
+          archive: false
+      - uses: actions/upload-artifact@v7
+        with:
+          path: cudart-llama-bin-win-cuda-13.5-x64.zip
+          archive: false
+
+  # llama-server (with the UI) and the CPU backends; then puts them into the Vulkan and CUDA zips,
+  # names every Windows zip for the release and smoke-tests each one
+  win-cpu:
+    needs: [plan, ui, win-vulkan, win-cuda12, win-cuda13]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.plan.outputs.build == 'true' && needs.plan.outputs.go == 'true' && contains(needs.plan.outputs.targets, ',win-cpu,') }}
+    runs-on: windows-2025-vs2026
+    env:
+      REL: ${{ needs.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/easy/source
+        with:
+          tag: ${{ needs.plan.outputs.tag }}
+          head: ${{ needs.plan.outputs.head }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: llama-ui
+          path: src/ui/apps/chat/dist
+      - name: Ninja and LLVM
+        run: |
+          choco install ninja
+          choco install llvm --version=22.1.8
+          echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+      - uses: ggml-org/ccache-action@v1.2.24
+        with:
+          key: easy-windows-2025-vs2026-x64-cpu
+          evict-old-files: 1d
+      - name: Build
+        working-directory: src
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build -G "Ninja Multi-Config" ^
+            -D CMAKE_TOOLCHAIN_FILE=cmake/x64-windows-llvm.cmake ^
+            -DLLAMA_BUILD_BORINGSSL=ON ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_BACKEND_DL=ON ^
+            -DGGML_CPU_ALL_VARIANTS=ON ^
+            -DGGML_OPENMP=ON ^
+            -DGGML_OPENMP_FETCH=ON ^
+            ${{ env.CMAKE_ARGS }}
+          cmake --build build --config Release
+      - name: Pack
+        run: |
+          New-Item -ItemType Directory -Force -Path win | Out-Null
+          7z a -snl win\llama-bin-win-cpu-x64.zip .\src\build\bin\Release\*
+      - name: The backend zips
+        uses: actions/download-artifact@v8
+        with:
+          pattern: '*-bin-win-*'
+          path: win
+          merge-multiple: true
+          skip-decompress: true
+      - name: Merge and name
+        shell: bash
+        run: |
+          bash .github/easy/winmerge.sh win "$REL"
+          ls -l win
+      - name: Smoke tests
+        shell: bash
+        run: |
+          set -e
+          for z in win/llama-$REL-bin-win-*.zip; do
+            b=$(basename "$z" .zip); kind=${b#llama-$REL-bin-win-}; kind=${kind%-x64}
+            extra=""
+            case "$kind" in cuda-*) extra="win/cudart-llama-bin-win-$kind-x64.zip" ;; esac
+            bash .github/easy/smoke.sh "$z" "win-$kind" $extra
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: win-final
+          path: |
+            win/llama-${{ env.REL }}-bin-win-*.zip
+            win/cudart-llama-bin-win-*.zip
+          compression-level: 0
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: smoke-win
+          path: smoke-win-*.md
+          if-no-files-found: ignore
+
+  release:
+    needs: [plan, ui, linux-cpu, linux-vulkan, linux-cuda, mac-arm64, mac-x64, win-vulkan, win-cuda12, win-cuda13, win-cpu]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.plan.outputs.build == 'true' && needs.plan.outputs.go == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      REL: ${{ needs.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Upstream at the tag, with the patch set (for the push)
+        if: needs.plan.outputs.dry == 'false'
+        uses: ./.github/easy/source
+        with:
+          tag: ${{ needs.plan.outputs.tag }}
+          head: ${{ needs.plan.outputs.head }}
+      - name: The plan
+        if: needs.plan.outputs.dry != 'false'
+        uses: actions/download-artifact@v8
+        with:
+          name: easy-plan
+          path: easy-plan
+      - name: Linux and macOS builds
+        uses: actions/download-artifact@v8
+        with:
+          pattern: '*-${{ env.REL }}-bin-*'
+          path: assets
+          merge-multiple: true
+          skip-decompress: true
+      - name: Windows builds
+        if: contains(needs.plan.outputs.targets, ',win-cpu,')
+        uses: actions/download-artifact@v8
+        with:
+          name: win-final
+          path: assets
+      - name: Smoke results
+        uses: actions/download-artifact@v8
+        with:
+          pattern: smoke-*
+          path: easy-plan/smoke
+          merge-multiple: true
+      - name: Release
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          UPCOMMIT: ${{ needs.plan.outputs.upcommit }}
+          RELEASE: ${{ needs.plan.outputs.release }}
+          HEAD_SHA: ${{ needs.plan.outputs.head }}
+          PATCHSET: ${{ needs.plan.outputs.patchset }}
+          DRY: ${{ needs.plan.outputs.dry }}
+          TARGETS: ${{ needs.plan.outputs.targets }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          CI_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          PUSH_TOKEN: ${{ secrets.EASY_KEEPER_TOKEN }}
+        run: |
+          ls -l assets
+          bash .github/easy/release.sh assets easy-plan src
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: release-notes
+          path: |
+            easy-plan/notes.md
+            assets/SHA256SUMS
+          if-no-files-found: ignore
+
+  easyengine:
+    needs: [plan, release]
+    if: needs.plan.outputs.dry == 'false' && needs.release.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: easy-plan
+          path: easy-plan
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ vars.EASY_ENGINE_REPO || 'CharlesMod/easyEngine' }}
+          ref: main
+          token: ${{ secrets.EASY_KEEPER_TOKEN }}
+          path: ee
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: ee/go.mod
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/gencatalog
+          key: gencatalog-${{ needs.plan.outputs.release }}
+          restore-keys: gencatalog-
+      - name: Move the pin
+        env:
+          REPO: ${{ github.repository }}
+          RELEASE: ${{ needs.plan.outputs.release }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          PATCHSET: ${{ needs.plan.outputs.patchset }}
+          EE_REPO: ${{ vars.EASY_ENGINE_REPO || 'CharlesMod/easyEngine' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GH_TOKEN: ${{ secrets.EASY_KEEPER_TOKEN }}
+        run: bash .github/easy/pr.sh ee easy-plan
+
+  issue:
+    needs: [plan, ui, linux-cpu, linux-vulkan, linux-cuda, mac-arm64, mac-x64, win-vulkan, win-cuda12, win-cuda13, win-cpu, release, easyengine]
+    if: failure() && needs.plan.outputs.dry == 'false' && needs.plan.outputs.go == 'true' && needs.plan.outputs.conflict != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Issue (a build, smoke test, release or PR failed)
+        env:
+          GH_TOKEN: ${{ secrets.EASY_KEEPER_TOKEN || github.token }}
+          ISSUE_REPO: ${{ vars.EASY_ISSUE_REPO || github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          RELEASE: ${{ needs.plan.outputs.release }}
+          RESULTS: ${{ toJSON(needs) }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          {
+            echo "easy-follow could not finish \`$RELEASE\` (upstream \`$TAG\`): $RUN_URL"
+            echo
+            echo "Failed jobs: $(jq -r 'to_entries | map(select(.value.result == "failure") | .key) | join(", ")' <<<"$RESULTS")."
+            echo
+            echo "Nothing past the failing step was published. Mending it: easyEngine docs/LLAMA-BUILD.md."
+          } > body.md
+          bash .github/easy/issue.sh "[easy-follow] $TAG: build failed" body.md

@@ -1,0 +1,37 @@
+name: easy source
+description: Upstream llama.cpp at the planned tag, with the easy patch set from the plan laid on top, in ./src
+inputs:
+  tag:
+    description: upstream build tag (bNNNNN)
+    required: true
+  head:
+    description: the commit the plan made (easy/<tag>)
+    required: true
+  upstream:
+    description: upstream repository
+    required: false
+    default: ggml-org/llama.cpp
+runs:
+  using: composite
+  steps:
+    - name: Upstream at the tag (full history, for the build number)
+      uses: actions/checkout@v6
+      with:
+        repository: ${{ inputs.upstream }}
+        ref: refs/tags/${{ inputs.tag }}
+        path: src
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: The plan
+      uses: actions/download-artifact@v8
+      with:
+        name: easy-plan
+        path: easy-plan
+
+    - name: The easy patch set
+      shell: bash
+      env:
+        TAG: ${{ inputs.tag }}
+        HEAD_SHA: ${{ inputs.head }}
+      run: bash .github/easy/source.sh src easy-plan "$TAG" "$HEAD_SHA"
