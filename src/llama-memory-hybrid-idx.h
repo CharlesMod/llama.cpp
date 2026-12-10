@@ -187,6 +187,10 @@ public:
     // nullptr with no indexer
     const llama_kv_cache_context * get_idx() const;
 
+    llama_kv_cache_context * get_idx_mut() {
+        return static_cast<llama_kv_cache_context *>(ctx_idx.get());
+    }
+
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
     uint32_t get_n_stream() const;
 
