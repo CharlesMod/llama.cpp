@@ -874,6 +874,51 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+enum llm_layered_mode {
+    LLM_LAYERED_NONE = 0,       // standard full-model graph
+    LLM_LAYERED_EMBED,          // Stage 0: embed ubatch tokens -> layered.res_buf[:, tok_off : tok_off+nt]
+    LLM_LAYERED_LAYER_ATTN,     // Stage 1a: layer il (PLE + hc_attn + attn/GDN + hc_combine) on ubatch u slice
+    LLM_LAYERED_LAYER_FFN,      // Stage 1b: layer il (hc_ffn + MoE FFN + hc_combine) on full N tokens (or cropped outputs on last layer)
+    LLM_LAYERED_HEAD,           // Stage 2: final hc_head_mix + lm_head on output rows (+ h_nextn if needed)
+};
+
+struct llm_layered_params {
+    llm_layered_mode mode    = LLM_LAYERED_NONE;
+    int32_t          il      = -1;      // layer index for LAYER_ATTN / LAYER_FFN
+    int64_t          tok_off = 0;       // token offset into res_buf for EMBED / LAYER_ATTN / FFN chunk
+    int64_t          n_total = 0;       // total tokens in res_buf
+    ggml_tensor *    res_buf = nullptr; // persistent device residual buffer [n_embd * hc, n_total] (F32)
+    const void *     replay  = nullptr; // captured per-ubatch host input replay snapshot for LAYER_ATTN
+    bool             crop_last_layer = false; // on final layer FFN, crop to crop_out_ids before FFN
+    const int32_t *  crop_out_ids    = nullptr; // global indices in [0..n_total) when crop_last_layer is true
+    int64_t          n_crop_out_ids  = 0;
+};
+
+// Opaque per-ubatch replay snapshot API for Qwen4 MoE layered prefill (implemented in src/models/qwen4exp.cpp)
+struct llm_qwen4exp_ubatch_replay;
+
+struct llm_qwen4exp_replay_deleter {
+    void operator()(llm_qwen4exp_ubatch_replay * p) const;
+};
+using llm_qwen4exp_replay_ptr = std::unique_ptr<llm_qwen4exp_ubatch_replay, llm_qwen4exp_replay_deleter>;
+
+llm_qwen4exp_replay_ptr llama_qwen4exp_capture_ubatch_replay(
+        const llama_model            & model,
+        const llama_cparams          & cparams,
+        const llama_memory_context_i * mctx,
+        const llama_ubatch           & ubatch,
+        int64_t                        tok_off);
+
+void llama_qwen4exp_restore_ubatch_cursors(
+        llama_memory_context_i           * mctx,
+        const llm_qwen4exp_ubatch_replay & snap);
+
+void llama_qwen4exp_clear_recr_cursor_override(
+        llama_memory_context_i * mctx);
+
+const llama_ubatch & llama_qwen4exp_replay_ubatch(const llm_qwen4exp_ubatch_replay & snap);
+int64_t              llama_qwen4exp_replay_tok_off(const llm_qwen4exp_ubatch_replay & snap);
+
 struct llm_graph_params {
     const llama_model * model = nullptr;
 
@@ -882,6 +927,8 @@ struct llm_graph_params {
     llama_ubatch ubatch; // note: intentionally make a copy
 
     llm_graph_type gtype;
+
+    llm_layered_params layered;
 
     ggml_backend_sched_t sched;
     ggml_backend_t backend_cpu;
@@ -990,6 +1037,12 @@ struct llm_graph_params {
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
+            layered.mode                    == other.layered.mode                    &&
+            layered.il                      == other.layered.il                      &&
+            layered.tok_off                 == other.layered.tok_off                 &&
+            layered.n_total                 == other.layered.n_total                 &&
+            layered.res_buf                 == other.layered.res_buf                 &&
+            layered.crop_last_layer         == other.layered.crop_last_layer         &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&

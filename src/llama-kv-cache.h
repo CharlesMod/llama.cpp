@@ -470,6 +470,23 @@ public:
     // see llama_kv_cache::get_prev_tokens()
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
+    // lightweight cursor snapshot/restore for layer-major (layered) prefill replay
+    struct cursor_state {
+        size_t   i_cur     = 0;
+        int32_t  n_kv      = 0;
+        uint32_t n_kv_rows = 0;
+    };
+
+    cursor_state save_cursor() const {
+        return { i_cur, n_kv, n_kv_rows };
+    }
+
+    void restore_cursor(const cursor_state & c) {
+        i_cur     = c.i_cur;
+        n_kv      = c.n_kv;
+        n_kv_rows = c.n_kv_rows;
+    }
+
 private:
     llama_memory_status status;
 

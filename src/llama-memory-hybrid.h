@@ -128,6 +128,13 @@ public:
     const llama_kv_cache_context * get_attn() const;
     const llama_memory_recurrent_context * get_recr() const;
 
+    llama_kv_cache_context * get_attn_mut() {
+        return static_cast<llama_kv_cache_context *>(ctx_attn.get());
+    }
+    llama_memory_recurrent_context * get_recr_mut() {
+        return static_cast<llama_memory_recurrent_context *>(ctx_recr.get());
+    }
+
 private:
     // the index of the next ubatch to process
     size_t i_next = 0;

@@ -3636,26 +3636,29 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
 ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);
 
-    // add on pooling layer
-    llm->build_pooling(cls, cls_b, cls_out, cls_out_b, cls_norm);
+    // intermediate layered-prefill stages write only to layered.res_buf (no logits/embeddings/sampling)
+    if (params.layered.mode == LLM_LAYERED_NONE || params.layered.mode == LLM_LAYERED_HEAD) {
+        // add on pooling layer
+        llm->build_pooling(cls, cls_b, cls_out, cls_out_b, cls_norm);
 
-    // add the LM head (if the context outputs logits)
-    llm->build_logits();
+        // add the LM head (if the context outputs logits)
+        llm->build_logits();
 
-    // add backend sampling layers (if any)
-    llm->build_sampling();
+        // add backend sampling layers (if any)
+        llm->build_sampling();
 
-    // if the gguf model was converted with --sentence-transformers-dense-modules
-    // there will be two additional dense projection layers
-    // dense linear projections are applied after pooling
-    // TODO: move reranking logic here and generalize
-    llm->build_dense_out(dense_2_out_layers, dense_2_out_layers_b, dense_3_out_layers);
+        // if the gguf model was converted with --sentence-transformers-dense-modules
+        // there will be two additional dense projection layers
+        // dense linear projections are applied after pooling
+        // TODO: move reranking logic here and generalize
+        llm->build_dense_out(dense_2_out_layers, dense_2_out_layers_b, dense_3_out_layers);
 
-    llm->build_layer_inp_dev();
+        llm->build_layer_inp_dev();
 
-    llm->build_h_nextn_dev();
+        llm->build_h_nextn_dev();
 
-    llm->res->set_outputs(params);
+        llm->res->set_outputs(params);
+    }
 
     return llm->res->get_gf();
 }

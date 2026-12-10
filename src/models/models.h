@@ -3246,6 +3246,8 @@ struct llama_model_qwen4exp : public llama_model_base {
         std::pair<ggml_tensor *, ggml_tensor *> build_qkvz(
                     ggml_tensor * input,
                             int   il);
+
+        void build_layered(const llm_graph_params & params);
     };
 
     // MTP draft head: one QSA block after the trunk, fed by the trunk's hc-wide residual

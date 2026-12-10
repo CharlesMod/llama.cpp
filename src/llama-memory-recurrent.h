@@ -207,6 +207,27 @@ public:
     bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
     uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
 
+    // lightweight cursor override for layer-major (layered) prefill replay
+    struct cursor_override {
+        bool     active      = false;
+        uint32_t head        = 0;
+        uint32_t n_rs        = 0;
+        int32_t  rs_z        = -1;
+        bool     rs_in_place = false;
+    };
+
+    cursor_override save_cursor() const {
+        return { true, get_head(), get_n_rs(), get_rs_z(), get_rs_in_place() };
+    }
+
+    void set_cursor_override(const cursor_override & ov) {
+        cur_override = ov;
+    }
+
+    void clear_cursor_override() {
+        cur_override = {};
+    }
+
 private:
     const llama_memory_status status;
 
@@ -222,4 +243,6 @@ private:
     //
 
     const bool is_full = false;
+
+    cursor_override cur_override;
 };

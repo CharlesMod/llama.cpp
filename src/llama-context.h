@@ -296,7 +296,22 @@ private:
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const;
+                          llm_graph_type   gtype,
+                const llm_layered_params & layered = {}) const;
+
+    llm_graph_result * process_layered_graph(
+                      const llama_ubatch & ubatch,
+                  llama_memory_context_i * mctx,
+                const llm_layered_params & layered,
+                             ggml_status & ret);
+
+    ggml_tensor * ensure_layered_res_buf(ggml_backend_dev_t dev, int64_t n_tokens);
+
+    int decode_layered_qwen4exp(
+                  llama_memory_context_i * mctx,
+                                uint32_t   n_tokens_all,
+                                uint32_t   n_outputs_all,
+                                    bool   has_samplers);
 
     llm_graph_cb graph_get_cb() const;
 
@@ -495,6 +510,15 @@ private:
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
+
+    // persistent per-device residual buffers for layer-major (layered) prefill
+    struct layered_res_entry {
+        ggml_context_ptr        ctx;
+        ggml_backend_buffer_ptr buf;
+        ggml_tensor *           tensor = nullptr;
+    };
+    std::map<ggml_backend_dev_t, layered_res_entry> layered_res_by_dev;
+    int64_t layered_res_cap = 0;
 
     bool has_evaluated_once = false;
 

@@ -209,6 +209,13 @@ llama_context::llama_context(
     cparams.embeddings_nextn_masked = false;
     cparams.offload_kqv             = params.offload_kqv;
     cparams.no_perf                 = params.no_perf;
+    cparams.layered_prefill         = params.layered_prefill;
+    if (const char * env_lp = std::getenv("LLAMA_LAYERED_PREFILL")) {
+        cparams.layered_prefill = std::atoi(env_lp) != 0;
+    }
+    if (cparams.layered_prefill && model.arch == LLM_ARCH_QWEN4EXP) {
+        LLAMA_LOG_INFO("%s: layered prefill enabled for %s\n", __func__, model.arch_name().c_str());
+    }
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
@@ -1887,6 +1894,426 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     return res;
 }
 
+ggml_tensor * llama_context::ensure_layered_res_buf(ggml_backend_dev_t dev, int64_t n_tokens) {
+    const int64_t n_embd_hc = (int64_t) model.hparams.n_embd * model.hparams.dsv4_hc_mult;
+    if (n_tokens > layered_res_cap) {
+        synchronize();
+        layered_res_by_dev.clear();
+        layered_res_cap = n_tokens;
+    }
+
+    auto it = layered_res_by_dev.find(dev);
+    if (it != layered_res_by_dev.end()) {
+        return it->second.tensor;
+    }
+
+    layered_res_entry entry;
+    ggml_init_params init_p = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    entry.ctx.reset(ggml_init(init_p));
+    entry.tensor = ggml_new_tensor_2d(entry.ctx.get(), GGML_TYPE_F32, n_embd_hc, layered_res_cap);
+    ggml_set_name(entry.tensor, "layered_res_buf");
+
+    ggml_backend_buffer_type_t buft = dev ? ggml_backend_dev_buffer_type(dev) : ggml_backend_cpu_buffer_type();
+    entry.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(entry.ctx.get(), buft));
+    if (!entry.buf && buft != ggml_backend_cpu_buffer_type()) {
+        LLAMA_LOG_WARN("%s: failed to allocate layered residual buffer on %s, falling back to CPU\n",
+                __func__, ggml_backend_dev_name(dev));
+        entry.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(entry.ctx.get(), ggml_backend_cpu_buffer_type()));
+    }
+    if (!entry.buf) {
+        LLAMA_LOG_ERROR("%s: failed to allocate layered residual buffer (%.2f MiB)\n",
+                __func__, (double) (n_embd_hc * layered_res_cap * sizeof(float)) / (1024.0 * 1024.0));
+        return nullptr;
+    }
+
+    ggml_tensor * t = entry.tensor;
+    layered_res_by_dev.emplace(dev, std::move(entry));
+    return t;
+}
+
+llm_graph_result * llama_context::process_layered_graph(
+        const llama_ubatch       & ubatch,
+        llama_memory_context_i   * mctx,
+        const llm_layered_params & layered,
+        ggml_status              & ret) {
+    auto * res = get_gf_res_prev();
+    const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type), layered);
+
+    gf_res_prev_active = nullptr;
+    res->reset();
+
+    ggml_backend_sched_reset(sched.get());
+    ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+
+    ggml_cgraph * gf = model.build_graph(gparams);
+    if (!gf) {
+        LLAMA_LOG_ERROR("%s: failed to initialize layered graph (mode=%d, il=%d)\n", __func__, (int) layered.mode, layered.il);
+        ret = GGML_STATUS_FAILED;
+        return nullptr;
+    }
+
+    if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        LLAMA_LOG_ERROR("%s: failed to allocate layered graph (mode=%d, il=%d)\n", __func__, (int) layered.mode, layered.il);
+        ret = GGML_STATUS_ALLOC_FAILED;
+        return nullptr;
+    }
+
+    res->set_inputs(&ubatch);
+
+    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (status != GGML_STATUS_SUCCESS) {
+        LLAMA_LOG_ERROR("%s: failed to compute layered graph (mode=%d, il=%d), compute status: %d\n",
+                __func__, (int) layered.mode, layered.il, (int) status);
+        ret = status;
+        return nullptr;
+    }
+
+    ret = GGML_STATUS_SUCCESS;
+    return res;
+}
+
+template<typename T>
+static void copy_tensor_async_rows(
+    const std::vector<ggml_tensor *> & tensors,
+    const buffer_view<T> & dst,
+    size_t stride,
+    uint32_t row_offset,
+    ggml_backend_sched_t sched,
+    std::vector<uint32_t> * counts = nullptr) {
+    if (!dst.has_data()) {
+        return;
+    }
+
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        auto * tensor = tensors[i];
+        if (tensor == nullptr) {
+            continue;
+        }
+
+        const uint32_t row = row_offset + i;
+        const size_t n_elements = ggml_nelements(tensor);
+        GGML_ASSERT(ggml_is_contiguous(tensor) && "sampling tensor must be contiguous for async copy");
+        GGML_ASSERT(n_elements <= stride);
+        GGML_ASSERT((size_t) row * stride + n_elements <= dst.size);
+
+        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched, tensor);
+        T * row_ptr = dst.data + (size_t) row * stride;
+        ggml_backend_tensor_get_async(backend, tensor, row_ptr, 0, ggml_nbytes(tensor));
+
+        if (counts) {
+            GGML_ASSERT(row < counts->size());
+            (*counts)[row] = n_elements;
+        }
+    }
+}
+
+static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers) {
+    for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
+        if (!ubatch.output[i]) {
+            continue;
+        }
+
+        // Check if the output token has at least one sequence without a backend sampler.
+        for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+            llama_seq_id seq_id = ubatch.seq_id[i][j];
+            if (samplers.find(seq_id) == samplers.end()) {
+                return true;
+            }
+        }
+    }
+    return false; // all sequences use backend sampling
+}
+
+int llama_context::decode_layered_qwen4exp(
+        llama_memory_context_i * mctx,
+                      uint32_t   n_tokens_all,
+                      uint32_t   n_outputs_all,
+                          bool   has_samplers) {
+    const auto & hparams = model.hparams;
+    const int    n_layer = hparams.n_layer();
+    const int64_t n_vocab = model.vocab.n_tokens();
+
+    int64_t ffn_chunk_max = 4096;
+    if (const char * env_chunk = std::getenv("LLAMA_LAYERED_FFN_CHUNK")) {
+        int64_t v = std::atoll(env_chunk);
+        if (v > 0) {
+            ffn_chunk_max = v;
+        }
+    }
+
+    // Pre-pass: apply each ubatch to the memory context and snapshot its host inputs & cursors
+    std::vector<llm_qwen4exp_replay_ptr> snaps;
+    int64_t tok_off_total = 0;
+    do {
+        if (!mctx->apply()) {
+            LLAMA_LOG_ERROR("%s: failed to apply memory context during layered pre-pass\n", __func__);
+            return -3;
+        }
+        const auto & ub = mctx->get_ubatch();
+        snaps.push_back(llama_qwen4exp_capture_ubatch_replay(model, cparams, mctx, ub, tok_off_total));
+        tok_off_total += ub.n_tokens;
+    } while (mctx->next());
+
+    GGML_ASSERT(!snaps.empty());
+    GGML_ASSERT(tok_off_total == (int64_t) n_tokens_all);
+
+    auto cleanup_on_error = [&](ggml_status status) -> int {
+        llama_qwen4exp_restore_ubatch_cursors(mctx, *snaps.back());
+        llama_qwen4exp_clear_recr_cursor_override(mctx);
+
+        llama_pos pos_min[LLAMA_MAX_SEQ];
+        for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            pos_min[s] = std::numeric_limits<llama_pos>::max();
+        }
+        for (const auto & snap : snaps) {
+            const auto & ub = llama_qwen4exp_replay_ubatch(*snap);
+            for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+                const auto & seq_id = ub.seq_id[i][0];
+                pos_min[seq_id] = std::min(pos_min[seq_id], ub.pos[i]);
+            }
+        }
+        for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            if (pos_min[s] != std::numeric_limits<llama_pos>::max()) {
+                memory->seq_rm(s, pos_min[s], -1);
+            }
+        }
+
+        switch (status) {
+            case GGML_STATUS_ABORTED:      return  2;
+            case GGML_STATUS_ALLOC_FAILED: return -2;
+            case GGML_STATUS_FAILED:       return -3;
+            case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
+        }
+        return -3;
+    };
+
+    // Allocate persistent residual buffer on layer 0's device
+    ggml_backend_dev_t cur_dev = model.dev_layer(0);
+    ggml_tensor * cur_res_buf = ensure_layered_res_buf(cur_dev, n_tokens_all);
+    if (!cur_res_buf) {
+        return cleanup_on_error(GGML_STATUS_ALLOC_FAILED);
+    }
+
+    // Stage 0: embed all ubatches into cur_res_buf
+    for (size_t u = 0; u < snaps.size(); ++u) {
+        const auto & ub = llama_qwen4exp_replay_ubatch(*snaps[u]);
+        n_outputs = 0;
+
+        llm_layered_params lp;
+        lp.mode    = LLM_LAYERED_EMBED;
+        lp.tok_off = llama_qwen4exp_replay_tok_off(*snaps[u]);
+        lp.n_total = n_tokens_all;
+        lp.res_buf = cur_res_buf;
+
+        ggml_status status = GGML_STATUS_SUCCESS;
+        if (!process_layered_graph(ub, nullptr, lp, status)) {
+            return cleanup_on_error(status);
+        }
+    }
+
+    // Prepare final-layer crop metadata when only a subset of tokens needs output logits
+    const bool do_crop_last_layer = (n_outputs_all > 0 && n_outputs_all < n_tokens_all && n_outputs_all <= cparams.n_ubatch);
+    std::vector<int32_t> global_out_ids;
+    llama_ubatch ubatch_head = {};
+    if (do_crop_last_layer) {
+        global_out_ids.reserve(n_outputs_all);
+        auto hd = std::make_shared<llama_ubatch::data_t>();
+        hd->output.assign(n_outputs_all, 1);
+        hd->n_seq_id.reserve(n_outputs_all);
+        hd->seq_id_data.reserve(n_outputs_all);
+
+        for (size_t u = 0; u < snaps.size(); ++u) {
+            const auto & ub = llama_qwen4exp_replay_ubatch(*snaps[u]);
+            const int64_t u_off = llama_qwen4exp_replay_tok_off(*snaps[u]);
+            for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+                if (ub.output && ub.output[i]) {
+                    global_out_ids.push_back((int32_t) (u_off + i));
+                    hd->n_seq_id.push_back(ub.n_seq_id[i]);
+                    for (int32_t j = 0; j < ub.n_seq_id[i]; ++j) {
+                        hd->seq_id_data.push_back(ub.seq_id[i][j]);
+                    }
+                }
+            }
+        }
+        GGML_ASSERT(global_out_ids.size() == n_outputs_all);
+
+        hd->seq_id.resize(n_outputs_all);
+        size_t s_off = 0;
+        for (uint32_t k = 0; k < n_outputs_all; ++k) {
+            hd->seq_id[k] = hd->seq_id_data.data() + s_off;
+            s_off += (size_t) hd->n_seq_id[k];
+        }
+
+        ubatch_head.n_tokens     = n_outputs_all;
+        ubatch_head.n_seq_tokens = n_outputs_all;
+        ubatch_head.n_seqs       = 1;
+        ubatch_head.n_seqs_unq   = 1;
+        ubatch_head.output       = hd->output.data();
+        ubatch_head.n_seq_id     = hd->n_seq_id.data();
+        ubatch_head.seq_id       = hd->seq_id.data();
+        ubatch_head.data         = std::move(hd);
+    }
+
+    // Stage 1: layer-major sweep over all trunk layers
+    for (int il = 0; il < n_layer; ++il) {
+        ggml_backend_dev_t layer_dev = model.dev_layer(il);
+        if (layer_dev != cur_dev) {
+            ggml_tensor * next_res_buf = ensure_layered_res_buf(layer_dev, n_tokens_all);
+            if (!next_res_buf) {
+                return cleanup_on_error(GGML_STATUS_ALLOC_FAILED);
+            }
+            synchronize();
+            ggml_backend_tensor_copy(cur_res_buf, next_res_buf);
+            cur_dev     = layer_dev;
+            cur_res_buf = next_res_buf;
+        }
+
+        // Sub-stage 1a: Attention / GDN (+ PLE if present) per ubatch in causal order
+        for (size_t u = 0; u < snaps.size(); ++u) {
+            llama_qwen4exp_restore_ubatch_cursors(mctx, *snaps[u]);
+            const auto & ub = llama_qwen4exp_replay_ubatch(*snaps[u]);
+            n_outputs = 0;
+
+            llm_layered_params lp;
+            lp.mode    = LLM_LAYERED_LAYER_ATTN;
+            lp.il      = il;
+            lp.tok_off = llama_qwen4exp_replay_tok_off(*snaps[u]);
+            lp.n_total = n_tokens_all;
+            lp.res_buf = cur_res_buf;
+            lp.replay  = snaps[u].get();
+
+            ggml_status status = GGML_STATUS_SUCCESS;
+            if (!process_layered_graph(ub, mctx, lp, status)) {
+                return cleanup_on_error(status);
+            }
+        }
+
+        // Sub-stage 1b: MoE FFN over the full batch (or cropped output rows on final layer)
+        if (il == n_layer - 1 && n_outputs_all == 0) {
+            continue;
+        }
+
+        if (il == n_layer - 1 && do_crop_last_layer) {
+            llama_ubatch ub_ffn = {};
+            ub_ffn.n_tokens = n_outputs_all;
+            n_outputs = 0;
+
+            llm_layered_params lp;
+            lp.mode            = LLM_LAYERED_LAYER_FFN;
+            lp.il              = il;
+            lp.tok_off         = 0;
+            lp.n_total         = n_tokens_all;
+            lp.res_buf         = cur_res_buf;
+            lp.crop_last_layer = true;
+            lp.crop_out_ids    = global_out_ids.data();
+            lp.n_crop_out_ids  = (int64_t) global_out_ids.size();
+
+            ggml_status status = GGML_STATUS_SUCCESS;
+            if (!process_layered_graph(ub_ffn, nullptr, lp, status)) {
+                return cleanup_on_error(status);
+            }
+        } else {
+            for (int64_t off = 0; off < (int64_t) n_tokens_all; off += ffn_chunk_max) {
+                const int64_t chunk = std::min<int64_t>(ffn_chunk_max, (int64_t) n_tokens_all - off);
+                llama_ubatch ub_ffn = {};
+                ub_ffn.n_tokens = (uint32_t) chunk;
+                n_outputs = 0;
+
+                llm_layered_params lp;
+                lp.mode    = LLM_LAYERED_LAYER_FFN;
+                lp.il      = il;
+                lp.tok_off = off;
+                lp.n_total = n_tokens_all;
+                lp.res_buf = cur_res_buf;
+
+                ggml_status status = GGML_STATUS_SUCCESS;
+                if (!process_layered_graph(ub_ffn, nullptr, lp, status)) {
+                    return cleanup_on_error(status);
+                }
+            }
+        }
+    }
+
+    // Restore final memory context cursors and clear recurrent override
+    llama_qwen4exp_restore_ubatch_cursors(mctx, *snaps.back());
+    llama_qwen4exp_clear_recr_cursor_override(mctx);
+
+    // Stage 2: final HC head + LM head on output rows
+    int64_t n_outputs_prev = 0;
+    auto run_head = [&](const llama_ubatch & ub_h, int64_t tok_off_h, int32_t n_out_h, bool cropped) -> int {
+        n_outputs = n_out_h;
+
+        llm_layered_params lp;
+        lp.mode            = LLM_LAYERED_HEAD;
+        lp.il              = -1;
+        lp.tok_off         = tok_off_h;
+        lp.n_total         = n_tokens_all;
+        lp.res_buf         = cur_res_buf;
+        lp.crop_last_layer = cropped;
+
+        ggml_status status = GGML_STATUS_SUCCESS;
+        const auto * res = process_layered_graph(ub_h, nullptr, lp, status);
+        if (!res) {
+            return cleanup_on_error(status);
+        }
+
+        auto * t_logits = res->get_logits();
+        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ub_h, sampling.samplers)) {
+            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+            GGML_ASSERT(backend_res != nullptr);
+            float * logits_out = logits.data + n_outputs_prev * n_vocab;
+            GGML_ASSERT(n_outputs_prev + n_outputs <= (int64_t) n_outputs_all);
+            GGML_ASSERT((n_outputs_prev + n_outputs) * n_vocab <= (int64_t) logits.size);
+            ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs * n_vocab * sizeof(float));
+        }
+
+        if (has_samplers) {
+            const auto stride = n_vocab;
+            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
+            copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
+            copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
+            copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+        }
+
+        n_outputs_prev += n_outputs;
+        return 0;
+    };
+
+    if (n_outputs_all > 0) {
+        if (do_crop_last_layer) {
+            int rc = run_head(ubatch_head, 0, (int32_t) n_outputs_all, true);
+            if (rc != 0) {
+                return rc;
+            }
+        } else {
+            for (size_t u = 0; u < snaps.size(); ++u) {
+                const auto & ub = llama_qwen4exp_replay_ubatch(*snaps[u]);
+                int32_t n_out_u = 0;
+                if (n_outputs_all == n_tokens_all) {
+                    n_out_u = (int32_t) ub.n_tokens;
+                } else {
+                    for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+                        n_out_u += (int32_t) (ub.output[i] != 0);
+                    }
+                }
+                if (n_out_u == 0) {
+                    continue;
+                }
+                int rc = run_head(ub, llama_qwen4exp_replay_tok_off(*snaps[u]), n_out_u, false);
+                if (rc != 0) {
+                    return rc;
+                }
+            }
+        }
+    }
+
+    return 0;
+}
+
 int llama_context::encode(const llama_batch_ext & batch_inp) {
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
@@ -2095,58 +2522,6 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     }
 
     return 0;
-}
-
-template<typename T>
-static void copy_tensor_async_rows(
-    const std::vector<ggml_tensor *> & tensors,
-    const buffer_view<T> & dst,
-    size_t stride,
-    uint32_t row_offset,
-    ggml_backend_sched_t sched,
-    std::vector<uint32_t> * counts = nullptr) {
-    if (!dst.has_data()) {
-        return;
-    }
-
-    for (size_t i = 0; i < tensors.size(); ++i) {
-        auto * tensor = tensors[i];
-        if (tensor == nullptr) {
-            continue;
-        }
-
-        const uint32_t row = row_offset + i;
-        const size_t n_elements = ggml_nelements(tensor);
-        GGML_ASSERT(ggml_is_contiguous(tensor) && "sampling tensor must be contiguous for async copy");
-        GGML_ASSERT(n_elements <= stride);
-        GGML_ASSERT((size_t) row * stride + n_elements <= dst.size);
-
-        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched, tensor);
-        T * row_ptr = dst.data + (size_t) row * stride;
-        ggml_backend_tensor_get_async(backend, tensor, row_ptr, 0, ggml_nbytes(tensor));
-
-        if (counts) {
-            GGML_ASSERT(row < counts->size());
-            (*counts)[row] = n_elements;
-        }
-    }
-}
-
-static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers) {
-    for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
-        if (!ubatch.output[i]) {
-            continue;
-        }
-
-        // Check if the output token has at least one sequence without a backend sampler.
-        for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
-            llama_seq_id seq_id = ubatch.seq_id[i][j];
-            if (samplers.find(seq_id) == samplers.end()) {
-                return true;
-            }
-        }
-    }
-    return false; // all sequences use backend sampling
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
@@ -2376,7 +2751,25 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
-    do {
+    const bool use_layered_qwen4exp =
+        cparams.layered_prefill &&
+        model.arch == LLM_ARCH_QWEN4EXP &&
+        cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+        !has_embd_row &&
+        !has_state_row &&
+        !cparams.embeddings &&
+        !cparams.embeddings_nextn &&
+        !cparams.embeddings_layer_inp_dev &&
+        std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; }) &&
+        cparams.causal_attn &&
+        n_tokens_all > cparams.n_ubatch;
+
+    if (use_layered_qwen4exp) {
+        int rc = decode_layered_qwen4exp(mctx.get(), n_tokens_all, n_outputs_all, has_samplers);
+        if (rc != 0) {
+            return rc;
+        }
+    } else do {
         const auto & ubatch = mctx->get_ubatch();
 
         // count the outputs in this ubatch
@@ -3106,12 +3499,14 @@ llm_graph_params llama_context::graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const {
+                          llm_graph_type   gtype,
+                const llm_layered_params & layered) const {
     return {
         /*.model       =*/ &model,
         /*.cparams     =*/ cparams,
         /*.ubatch      =*/ ubatch,
         /*.gtype       =*/ gtype,
+        /*.layered     =*/ layered,
         /*.sched       =*/ sched.get(),
         /*.backend_cpu =*/ backend_cpu,
         /*.cvec        =*/ cvec.get(),
@@ -3124,7 +3519,7 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
-        /*.samplers    =*/ sampling.samplers,
+        /*.samplers    =*/ (layered.mode == LLM_LAYERED_NONE || layered.mode == LLM_LAYERED_HEAD) ? sampling.samplers : std::map<llama_seq_id, llama_sampler *>(),
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
@@ -4490,6 +4885,7 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.layered_prefill             =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,

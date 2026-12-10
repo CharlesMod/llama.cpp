@@ -1450,18 +1450,30 @@ const llama_ubatch & llama_memory_recurrent_context::get_ubatch() const {
 }
 
 uint32_t llama_memory_recurrent_context::get_n_rs() const {
+    if (cur_override.active) {
+        return cur_override.n_rs;
+    }
     return is_full ? mem->size : mem->n;
 }
 
 uint32_t llama_memory_recurrent_context::get_head() const {
+    if (cur_override.active) {
+        return cur_override.head;
+    }
     return is_full ? 0 : mem->head;
 }
 
 int32_t llama_memory_recurrent_context::get_rs_z() const {
+    if (cur_override.active) {
+        return cur_override.rs_z;
+    }
     return is_full ? 0 : mem->rs_z;
 }
 
 bool llama_memory_recurrent_context::get_rs_in_place() const {
+    if (cur_override.active) {
+        return cur_override.rs_in_place;
+    }
     // rollback snapshots, zeroed states and extra states go through the gather
     if (is_full || get_rs_snapshots() || mem->rs_z >= 0 || mem->n != get_ubatch().n_seqs) {
         return false;
