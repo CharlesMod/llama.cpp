@@ -2137,7 +2137,12 @@ void llama_model_qwen4exp::graph::build_layered(const llm_graph_params & params)
         case LLM_LAYERED_HEAD: {
             ggml_tensor * res_hc = view_res_slice(params.layered.tok_off, n_tokens);
 
-            if (!params.layered.crop_last_layer && n_outputs < n_tokens) {
+            const bool crop_before = !params.layered.crop_last_layer && n_outputs > 0 && n_outputs < n_tokens &&
+                                     (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
+            const bool crop_after  = !params.layered.crop_last_layer && n_outputs > 0 && n_outputs < n_tokens &&
+                                     (cparams.embeddings_nextn && !cparams.embeddings_nextn_masked);
+
+            if (crop_before) {
                 ggml_tensor * inp_out_ids = build_inp_out_ids();
                 res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd * hc, res_hc->ne[2]);
                 res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
@@ -2147,6 +2152,18 @@ void llama_model_qwen4exp::graph::build_layered(const llm_graph_params & params)
             res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd * hc, res_hc->ne[2]);
             cb(res->t_h_nextn, "h_nextn", -1);
             ggml_build_forward_expand(gf, res->t_h_nextn);
+
+            // when n_outputs == 0 (unmasked MTP prefill ubatch), only export h_nextn and skip lm_head
+            if (n_outputs == 0) {
+                return;
+            }
+
+            if (crop_after) {
+                ggml_tensor * inp_out_ids = build_inp_out_ids();
+                res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd * hc, res_hc->ne[2]);
+                res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
+                res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+            }
 
             hc_mix head_mix = build_hc_mix(res_hc,
                     model.hc_head_norm, model.hc_head_down, model.hc_head_up,

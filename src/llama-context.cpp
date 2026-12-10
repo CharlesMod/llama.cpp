@@ -2116,7 +2116,10 @@ int llama_context::decode_layered_qwen4exp(
     }
 
     // Prepare final-layer crop metadata when only a subset of tokens needs output logits
-    const bool do_crop_last_layer = (n_outputs_all > 0 && n_outputs_all < n_tokens_all && n_outputs_all <= cparams.n_ubatch);
+    // (disabled when MTP needs unmasked hidden states across all tokens)
+    const bool need_h_nextn_all = cparams.embeddings_nextn && !cparams.embeddings_nextn_masked;
+    const bool write_h_nextn    = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
+    const bool do_crop_last_layer = (!cparams.embeddings_nextn && n_outputs_all > 0 && n_outputs_all < n_tokens_all && n_outputs_all <= cparams.n_ubatch);
     std::vector<int32_t> global_out_ids;
     llama_ubatch ubatch_head = {};
     if (do_crop_last_layer) {
@@ -2193,7 +2196,7 @@ int llama_context::decode_layered_qwen4exp(
         }
 
         // Sub-stage 1b: MoE FFN over the full batch (or cropped output rows on final layer)
-        if (il == n_layer - 1 && n_outputs_all == 0) {
+        if (il == n_layer - 1 && n_outputs_all == 0 && !need_h_nextn_all) {
             continue;
         }
 
@@ -2242,8 +2245,9 @@ int llama_context::decode_layered_qwen4exp(
     llama_qwen4exp_restore_ubatch_cursors(mctx, *snaps.back());
     llama_qwen4exp_clear_recr_cursor_override(mctx);
 
-    // Stage 2: final HC head + LM head on output rows
+    // Stage 2: final HC head + LM head on output rows (+ h_nextn export for MTP)
     int64_t n_outputs_prev = 0;
+    int64_t n_tokens_prev  = 0;
     auto run_head = [&](const llama_ubatch & ub_h, int64_t tok_off_h, int32_t n_out_h, bool cropped) -> int {
         n_outputs = n_out_h;
 
@@ -2261,7 +2265,9 @@ int llama_context::decode_layered_qwen4exp(
             return cleanup_on_error(status);
         }
 
-        auto * t_logits = res->get_logits();
+        auto * t_logits  = res->get_logits();
+        auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn() : nullptr;
+
         if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ub_h, sampling.samplers)) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
@@ -2271,7 +2277,30 @@ int llama_context::decode_layered_qwen4exp(
             ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs * n_vocab * sizeof(float));
         }
 
-        if (has_samplers) {
+        if (cparams.embeddings_nextn) {
+            const bool    masked = cparams.embeddings_nextn_masked;
+            const int64_t n_rows = masked ? n_outputs      : (int64_t) ub_h.n_tokens;
+            const int64_t offset = masked ? n_outputs_prev : n_tokens_prev;
+
+            if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !write_h_nextn) {
+                ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
+                GGML_ASSERT(backend_h != nullptr);
+
+                const uint32_t n_embd_out = hparams.n_embd_out();
+                float * embd_nextn_out    = embd_nextn.data + offset * n_embd_out;
+                GGML_ASSERT((offset + n_rows) * n_embd_out <= (int64_t) embd_nextn.size);
+                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows * n_embd_out * sizeof(float));
+
+                if (!masked) {
+                    GGML_ASSERT(ub_h.data && ub_h.data->batch_idxs.size() == ub_h.n_tokens);
+                    GGML_ASSERT(embd_batch_idxs.size() == (size_t) n_tokens_prev);
+                    const auto & batch_idxs = ub_h.data->batch_idxs;
+                    embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
+                }
+            }
+        }
+
+        if (has_samplers && n_outputs > 0) {
             const auto stride = n_vocab;
             copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
             copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
@@ -2280,10 +2309,11 @@ int llama_context::decode_layered_qwen4exp(
         }
 
         n_outputs_prev += n_outputs;
+        n_tokens_prev  += ub_h.n_tokens;
         return 0;
     };
 
-    if (n_outputs_all > 0) {
+    if (n_outputs_all > 0 || need_h_nextn_all) {
         if (do_crop_last_layer) {
             int rc = run_head(ubatch_head, 0, (int32_t) n_outputs_all, true);
             if (rc != 0) {
@@ -2300,7 +2330,8 @@ int llama_context::decode_layered_qwen4exp(
                         n_out_u += (int32_t) (ub.output[i] != 0);
                     }
                 }
-                if (n_out_u == 0) {
+                if (n_out_u == 0 && !need_h_nextn_all) {
+                    n_tokens_prev += ub.n_tokens;
                     continue;
                 }
                 int rc = run_head(ub, llama_qwen4exp_replay_tok_off(*snaps[u]), n_out_u, false);
@@ -2758,7 +2789,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         !has_embd_row &&
         !has_state_row &&
         !cparams.embeddings &&
-        !cparams.embeddings_nextn &&
         !cparams.embeddings_layer_inp_dev &&
         std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; }) &&
         cparams.causal_attn &&
