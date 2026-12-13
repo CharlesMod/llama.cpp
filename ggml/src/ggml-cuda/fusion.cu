@@ -1,4 +1,5 @@
 #include "fusion.cuh"
+#include "mmvq-gp100.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
@@ -148,7 +149,9 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     return use_mul_mat_vec_f;
 }
 
-bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor,
+                                         const ggml_tensor * dst_fused,
+                                         const ggml_cuda_mm_fusion_args_host * fusion) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
@@ -161,9 +164,15 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     bool use_mul_mat_vec_q = ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !bad_padding_clear &&
                              (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32;
 
-    // fusion is not universally faster on pre-Volta; enable dense ncols_dst=1 MUL_MAT fusion on sm_61,
-    // while keeping MUL_MAT_ID (where mul_mat_vec_q_moe<..., true> spills registers on Pascal) unfused.
-    if (cc < GGML_CUDA_CC_VOLTA && !(GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DP4A && tensor->op == GGML_OP_MUL_MAT)) {
+    // fusion is not universally faster on pre-Volta:
+    // - sm_60 (GP100): only fuse gate/up/GLU patterns handled natively by the fp16 mmvq-gp100 kernel.
+    // - sm_61 (DP4A): enable dense ncols_dst=1 MUL_MAT fusion, keeping MUL_MAT_ID unfused to avoid spills.
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_PASCAL) {
+        if (tensor->op != GGML_OP_MUL_MAT || !dst_fused || !fusion ||
+                !ggml_cuda_gp100_mmvq_supported(cc, src0, src1, tensor->src[2], dst_fused, fusion)) {
+            return false;
+        }
+    } else if (cc < GGML_CUDA_CC_VOLTA && !(GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DP4A && tensor->op == GGML_OP_MUL_MAT)) {
         return false;
     }
     //we only support fusion for ncols_dst = 1
@@ -3027,7 +3036,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
+            {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate->src[0];
                 fusion_data.x_scale    = ggml_get_src_scale(up, 0);
@@ -3035,10 +3044,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.glu_op     = ggml_get_glu_op(glu);
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
 
-                ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
-                fused_mul_mat_vec = true;
-                fused_node_count  = 3;
-                break;
+                if (ggml_cuda_should_fuse_mul_mat_vec_q(up, glu, &fusion_data)) {
+                    ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 3;
+                    break;
+                }
             }
 
             if (ggml_cuda_should_fuse_mul_mat_q(up, gate, glu)) {
@@ -3153,7 +3164,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
-        ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        if (!ggml_cuda_gp100_rms_norm_mul(*cuda_ctx, node, cgraph->nodes[i + 1], false)) {
+            ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        }
         return 1;
     }
 
