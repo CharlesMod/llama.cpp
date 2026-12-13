@@ -12,7 +12,7 @@ R=$RELEASE
 declare -A want=(
 	[linux-cpu]="llama-$R-bin-ubuntu-x64.tar.gz"
 	[linux-vulkan]="llama-$R-bin-ubuntu-vulkan-x64.tar.gz"
-	[linux-cuda]="llama-$R-bin-ubuntu-cuda-12.8-x64.tar.gz cudart-llama-$R-bin-ubuntu-cuda-12.8-x64.tar.gz"
+	[linux-cuda]="llama-$R-bin-ubuntu-cuda-12.9-x64.tar.gz cudart-llama-$R-bin-ubuntu-cuda-12.9-x64.tar.gz"
 	[mac-arm64]="llama-$R-bin-macos-arm64.tar.gz"
 	[mac-x64]="llama-$R-bin-macos-x64.tar.gz"
 	[win-cpu]="llama-$R-bin-win-cpu-x64.zip"
@@ -43,7 +43,7 @@ notes=$plan/notes.md
 	echo "|---|---|---|---|---|"
 	cat "$plan"/smoke/*.md 2>/dev/null | sort || true
 	echo
-	echo "CUDA (Linux, 12.8): \`50-virtual;60-real;61-real;61-virtual;70-virtual;75-real;80-virtual;86-real;89-real;90-virtual;120a-real\` (P100/P40, GTX 1650 Ti, RTX 3050, RTX 5080 native). Windows CUDA 12.4 and 13.5: upstream's default sets."
+	echo "CUDA (Linux, 12.9): \`50-virtual;60-real;61-real;61-virtual;70-virtual;75-real;80-virtual;86-real;89-real;90-virtual;120a-real\` (P100/P40, GTX 1650 Ti, RTX 3050, RTX 5080 native). Windows CUDA 12.4 and 13.5: upstream's default sets."
 	echo
 	echo "Checksums: \`SHA256SUMS\` (sha256sum format). GitHub's per-asset sha256 digests carry the same values; easyEngine's \`tools/gencatalog\` reads those."
 	echo "The patch series itself: \`easy-patches-$R.tar.gz\` (git format-patch, apply with \`git am\` on \`$TAG\`)."

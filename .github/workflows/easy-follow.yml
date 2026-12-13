@@ -294,7 +294,7 @@ jobs:
     needs: [plan, ui]
     if: needs.plan.outputs.build == 'true' && needs.plan.outputs.go == 'true' && contains(needs.plan.outputs.targets, ',linux-cuda,')
     runs-on: ubuntu-24.04
-    container: nvidia/cuda:12.8.2-devel-ubuntu24.04
+    container: nvidia/cuda:12.9.2-devel-ubuntu24.04
     defaults:
       run:
         shell: bash
@@ -321,7 +321,7 @@ jobs:
           path: src/ui/apps/chat/dist
       - uses: ggml-org/ccache-action@v1.2.24
         with:
-          key: easy-ubuntu-24.04-cuda-12.8-x64
+          key: easy-ubuntu-24.04-cuda-12.9-x64
           evict-old-files: 1d
           max-size: 1G
       - name: Build
@@ -336,6 +336,7 @@ jobs:
             -DGGML_NATIVE=OFF \
             -DGGML_CPU_ALL_VARIANTS=ON \
             -DGGML_CUDA=ON \
+            -DGGML_NCCL=OFF \
             -DGGML_CUDA_NCCL=OFF \
             -DGGML_CUDA_CCCL_VERSION=v3.4.3 \
             "-DCMAKE_CUDA_ARCHITECTURES=50-virtual;60-real;61-real;61-virtual;70-virtual;75-real;80-virtual;86-real;89-real;90-virtual;120a-real" \
@@ -344,23 +345,23 @@ jobs:
       - name: Pack
         run: |
           cp src/LICENSE src/build/bin/
-          tar -czf "llama-$REL-bin-ubuntu-cuda-12.8-x64.tar.gz" --transform "s,^\.,llama-$REL," -C src/build/bin .
+          tar -czf "llama-$REL-bin-ubuntu-cuda-12.9-x64.tar.gz" --transform "s,^\.,llama-$REL," -C src/build/bin .
           # the CUDA runtime the backend links, as plain files, unpacked beside llama-server by easyEngine
           mkdir -p cudart
           cp -L /usr/local/cuda/lib64/libcudart.so.12 /usr/local/cuda/lib64/libcublas.so.12 /usr/local/cuda/lib64/libcublasLt.so.12 cudart/
-          tar -czf "cudart-llama-$REL-bin-ubuntu-cuda-12.8-x64.tar.gz" --transform "s,^\.,cudart-llama-$REL-bin-ubuntu-cuda-12.8-x64," -C cudart .
+          tar -czf "cudart-llama-$REL-bin-ubuntu-cuda-12.9-x64.tar.gz" --transform "s,^\.,cudart-llama-$REL-bin-ubuntu-cuda-12.9-x64," -C cudart .
       - name: Smoke test (no GPU; the driver stub lets the CUDA backend load)
         run: |
           mkdir -p "$RUNNER_TEMP/cudastub"
           ln -sf /usr/local/cuda/lib64/stubs/libcuda.so "$RUNNER_TEMP/cudastub/libcuda.so.1"
-          SMOKE_LIB="$RUNNER_TEMP/cudastub" bash .github/easy/smoke.sh "llama-$REL-bin-ubuntu-cuda-12.8-x64.tar.gz" linux-cuda "cudart-llama-$REL-bin-ubuntu-cuda-12.8-x64.tar.gz"
+          SMOKE_LIB="$RUNNER_TEMP/cudastub" bash .github/easy/smoke.sh "llama-$REL-bin-ubuntu-cuda-12.9-x64.tar.gz" linux-cuda "cudart-llama-$REL-bin-ubuntu-cuda-12.9-x64.tar.gz"
       - uses: actions/upload-artifact@v7
         with:
-          path: llama-${{ env.REL }}-bin-ubuntu-cuda-12.8-x64.tar.gz
+          path: llama-${{ env.REL }}-bin-ubuntu-cuda-12.9-x64.tar.gz
           archive: false
       - uses: actions/upload-artifact@v7
         with:
-          path: cudart-llama-${{ env.REL }}-bin-ubuntu-cuda-12.8-x64.tar.gz
+          path: cudart-llama-${{ env.REL }}-bin-ubuntu-cuda-12.9-x64.tar.gz
           archive: false
       - uses: actions/upload-artifact@v7
         if: always()
