@@ -181,13 +181,23 @@ jobs:
   linux-cpu:
     needs: [plan, ui]
     if: needs.plan.outputs.build == 'true' && needs.plan.outputs.go == 'true' && contains(needs.plan.outputs.targets, ',linux-cpu,')
-    runs-on: ubuntu-22.04
+    runs-on: [self-hosted, linux, x64, hive-ci]
+    container: ubuntu:24.04
+    defaults:
+      run:
+        shell: bash
     env:
       REL: ${{ needs.plan.outputs.release }}
     steps:
+      - name: Dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates curl build-essential cmake ninja-build libssl-dev jq
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Git safe directories
+        run: git config --global --add safe.directory '*'
       - uses: ./.github/easy/source
         with:
           tag: ${{ needs.plan.outputs.tag }}
@@ -196,18 +206,14 @@ jobs:
         with:
           name: llama-ui
           path: src/ui/apps/chat/dist
-      - name: Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential libssl-dev
       - uses: ggml-org/ccache-action@v1.2.24
         with:
-          key: easy-ubuntu-22.04-cpu
+          key: easy-ubuntu-24.04-cpu
           evict-old-files: 1d
       - name: Build
         working-directory: src
         run: |
-          cmake -B build \
+          cmake -G Ninja -B build \
             -DCMAKE_INSTALL_RPATH='$ORIGIN' \
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
             -DGGML_BACKEND_DL=ON \
@@ -293,7 +299,7 @@ jobs:
   linux-cuda:
     needs: [plan, ui]
     if: needs.plan.outputs.build == 'true' && needs.plan.outputs.go == 'true' && contains(needs.plan.outputs.targets, ',linux-cuda,')
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, hive-ci]
     container: nvidia/cuda:12.9.2-devel-ubuntu24.04
     defaults:
       run:
@@ -323,13 +329,13 @@ jobs:
         with:
           key: easy-ubuntu-24.04-cuda-12.9-x64
           evict-old-files: 1d
-          max-size: 1G
+          max-size: 4G
       - name: Build
         working-directory: src
-        # the Hive's cards natively: P100/P40 (60, 61), GTX 1650 Ti (75), RTX 3050 (86), RTX 5080 (120a);
-        # the rest of upstream's CUDA 12 set as PTX or SASS, as before
+        # the Hive's cards natively (P100=60, P40/GTX1080=61, GTX1650Ti=75, RTX3050=86, Ada=89, RTX5080=120a)
+        # plus Hopper+ forward PTX (90-virtual); Ninja + --threads 2 saturates multi-core runners without RAM spikes.
         run: |
-          cmake -B build \
+          cmake -G Ninja -B build \
             -DCMAKE_INSTALL_RPATH='$ORIGIN' \
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
             -DGGML_BACKEND_DL=ON \
@@ -339,9 +345,12 @@ jobs:
             -DGGML_NCCL=OFF \
             -DGGML_CUDA_NCCL=OFF \
             -DGGML_CUDA_CCCL_VERSION=v3.4.3 \
-            "-DCMAKE_CUDA_ARCHITECTURES=50-virtual;60-real;61-real;61-virtual;70-virtual;75-real;80-virtual;86-real;89-real;90-virtual;120a-real" \
+            "-DCMAKE_CUDA_FLAGS=--threads 2" \
+            "-DCMAKE_CUDA_ARCHITECTURES=60-real;61-real;75-real;86-real;89-real;90-virtual;120a-real" \
             $CMAKE_ARGS
-          cmake --build build --config Release -j $(nproc)
+          JOBS=$(( $(nproc) / 2 ))
+          [ "$JOBS" -lt 4 ] && JOBS=$(nproc)
+          cmake --build build --config Release -j "$JOBS"
       - name: Pack
         run: |
           cp src/LICENSE src/build/bin/
