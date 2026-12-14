@@ -2371,6 +2371,12 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         }
     }
 
+    if (compute_type == GGML_TYPE_F16 &&
+            ((!ggml_is_contiguously_allocated(src0) && ggml_get_to_fp16_nc_cuda(src0->type) == nullptr) ||
+             (!ggml_is_contiguously_allocated(src1) && ggml_get_to_fp16_nc_cuda(src1->type) == nullptr))) {
+        compute_type = GGML_TYPE_F32;
+    }
+
     constexpr size_t max_src0_convert_size = 512ull * 1024 * 1024;
     const size_t src0_f32_size = ggml_nelements(src0) * sizeof(float);
 

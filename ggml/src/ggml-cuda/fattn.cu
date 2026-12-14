@@ -866,7 +866,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 }
             } else if (!sparse_decode) {
                 // The vec kernel has no GQA reuse: on quantized caches it re-reads and re-dequantizes K/V per query
-                // head, losing to the fused MMA dequant at depth (muse/nemotron nkvu q8 TG -13/-20 % at 64k).
+                // head, losing to the fused MMA dequant at depth (nkvu q8 TG -13/-20 % at 64k).
                 if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
                     if (Q->ne[1] <= 2 && !ggml_cuda_fattn_mma_f16_fused_q_applies(cc, dst)) {
                         return BEST_FATTN_KERNEL_VEC;
