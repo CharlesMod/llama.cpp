@@ -448,13 +448,10 @@ jobs:
         with:
           name: llama-ui
           path: src/ui/apps/chat/dist
-      - uses: ggml-org/ccache-action@v1.2.24
-        with:
-          key: easy-macos-15-intel-x64
-          evict-old-files: 1d
       - name: Build
         working-directory: src
-        # Metal is off on x64, as upstream (its runners have no GPU)
+        # Metal is off on x64, as upstream (its runners have no GPU); omit ccache-action on
+        # macos-15-intel where Homebrew bottle retirement causes ccache install to hang.
         run: |
           cmake -B build \
             -DGGML_METAL=OFF \
@@ -462,8 +459,7 @@ jobs:
             -DCMAKE_INSTALL_RPATH='@loader_path' \
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
             -DLLAMA_FATAL_WARNINGS=ON \
-            -DLLAMA_BUILD_BORINGSSL=ON \
-            $CMAKE_ARGS
+            -DLLAMA_BUILD_BORINGSSL=ON
           cmake --build build --config Release -j $(sysctl -n hw.logicalcpu)
       - name: Pack
         run: |
